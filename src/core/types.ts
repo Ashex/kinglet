@@ -319,6 +319,17 @@ export interface ThreadInfo {
   anchor?: MessageAnchor;
 }
 
+export interface IncomingAttachment {
+  url: string;
+  name: string | null;
+  mimeType: string;
+  size: number | null;
+  width: number | null;
+  height: number | null;
+  spoiler: boolean;
+  alt: string | null;
+}
+
 export interface IncomingMessage {
   uri: string;
   rkey: string;
@@ -333,8 +344,15 @@ export interface IncomingMessage {
   parentRkey: string | null;
   parentAuthorDid: string | null;
   attachmentCount: number;
+  attachments: IncomingAttachment[];
   /** Whether a bridge wrote it for someone on another platform, whatever account it is under. */
   bridged: boolean;
+}
+
+export interface OutgoingFile {
+  file: File;
+  alt?: string;
+  spoiler?: boolean;
 }
 
 export interface OutgoingMessage {
@@ -343,7 +361,18 @@ export interface OutgoingMessage {
   facets?: Facet[];
   suppressedEmbeds?: string[];
   parent?: { did: string; rkey: string };
-  files?: File[];
+  files?: OutgoingFile[];
+}
+
+export interface DownloadAttachmentOptions {
+  maxBytes?: number;
+  signal?: AbortSignal;
+}
+
+export interface DownloadedAttachment {
+  bytes: Uint8Array;
+  mimeType: string;
+  name: string;
 }
 
 export interface CreateChannelInput {
@@ -372,6 +401,11 @@ export interface ColibriClientLike {
 
   /** Sends through the outbox and returns the record key the message landed under. */
   sendViaOutbox(message: OutgoingMessage): Promise<{ rkey: string }>;
+  /** Downloads an inbound attachment from the configured AppView with a size cap. */
+  downloadAttachment(
+    attachment: IncomingAttachment,
+    options?: DownloadAttachmentOptions,
+  ): Promise<DownloadedAttachment>;
   react(target: MessageAnchor, emoji: string): Promise<void>;
 
   /** Joins a Space with an invite code or link. `pending` means it reviews new members first. */

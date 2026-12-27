@@ -43,7 +43,8 @@ This table summarizes the repository layout and boundary rules.
 | `facets.ts` | Markdown-to-Colibri rich-text compilation, UTF-8 byte truncation (`2048` / `32` / `128`), and code-block-safe chunking |
 | `directory.ts` | Channel, member, and role lookups; DID/role allowlist enforcement; mention facet resolution |
 | `coordinator.ts` | Status updates, lazy anchored threads, escalations, thread watching, offline backfill, and reply routing |
-| `client-factory.ts` | Adapts `@colibri-social/sdk` (`ColibriClient`, `Outbox`, live subscriptions) to `ColibriClientLike` |
+| `client-factory.ts` | Adapts `@colibri-social/sdk` (`ColibriClient`, `Outbox`, live subscriptions, attachment downloads) to `ColibriClientLike` |
+| `media.ts` | Magic-byte MIME sniffing, raster verification, filename sanitization, and bounded streaming downloads |
 | `redact.ts` | Redacts common secret formats before automated posts reach Colibri |
 
 ### BB modules (`src/bb/`)
@@ -59,6 +60,7 @@ This table summarizes the repository layout and boundary rules.
 | `answers.ts` | Parses strict approval commands and structured question replies |
 | `tools.ts` | Registers `kinglet_post_status`, `kinglet_escalate`, `kinglet_resolve_escalation`, and synchronous `bb.agents.configure` |
 | `cli.ts` | Implements `bb kinglet` subcommands |
+| `media.ts` | Confined outbound file reading (`bb.sdk.files.read`) and inbound attachment staging (`bb.sdk.projects.attachments.upload`) |
 | `markdown.ts` | Escapes and excerpts untrusted text for Colibri posts |
 
 ### OMP modules (`src/omp/`)
@@ -74,6 +76,7 @@ This table summarizes the repository layout and boundary rules.
 | `tools.ts` | Registers `kinglet_post_status`, `kinglet_escalate`, and `kinglet_resolve_escalation` using `pi.zod` |
 | `commands.ts` | Implements `/kinglet` slash commands |
 | `files.ts` | Atomic `0600` file and `0700` directory helpers |
+| `media.ts` | `cwd`-confined outbound file loading and private inbound attachment staging with inline raster images |
 | `markdown.ts` | Escapes and excerpts untrusted text for Colibri posts |
 
 ## Connect another host

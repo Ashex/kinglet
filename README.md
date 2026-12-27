@@ -9,10 +9,10 @@ One package (`bb-plugin-kinglet`) serves two hosts:
 
 ## What Kinglet does
 
-- **Flat updates with lazy threads:** Agents post milestones to a project channel with `kinglet_post_status`. Follow-up details open a thread under that update only when needed.
-- **Targeted escalations:** Agents call `kinglet_escalate` to tag specific people or roles in an escalations channel and close resolved questions with `kinglet_resolve_escalation`.
+- **Flat updates with lazy threads:** Agents post milestones to a project channel with `kinglet_post_status` and can attach images or binary files. Follow-up details open a thread under that update only when needed.
+- **Targeted escalations:** Agents call `kinglet_escalate` to tag specific people or roles in an escalations channel (with optional attached images or files) and close resolved questions with `kinglet_resolve_escalation`.
 - **Unanswered prompt safety net:** Approvals, structured questions, and plan reviews that stay unanswered past a grace period escalate automatically, while secrets are redacted and UI-only forms stay inside the host.
-- **Two-way allowlisted replies:** Replies to escalations, status updates, or threads under either message route back to the agent only when sent by an explicitly allowed account DID or Space role.
+- **Two-way allowlisted replies and attachments:** Replies (including images and files) to escalations, status updates, or threads under either message route back to the agent only when sent by an explicitly allowed account DID or Space role.
 
 ## Install
 

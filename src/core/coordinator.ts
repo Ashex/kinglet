@@ -16,6 +16,7 @@ import type {
   InboundMatch,
   IncomingMessage,
   MatchVia,
+  OutgoingFile,
   ReplyAliasRecord,
   StatusAnchorRecord,
   ThreadInfo,
@@ -62,7 +63,7 @@ export interface PostStatusInput {
   /** Posts into the thread of this update. */
   followUpTo?: string;
   threadTitle?: string;
-  files?: File[];
+  files?: OutgoingFile[];
 }
 
 export interface PostStatusResult {
@@ -91,6 +92,7 @@ export interface EscalateInput {
   /** Link to the agent's thread. Loopback URLs are left out. */
   threadUrl?: string | null;
   metadata?: unknown;
+  files?: OutgoingFile[];
 }
 
 export interface EscalateResult {
@@ -141,7 +143,6 @@ export class ColibriCoordinator {
   readonly #now: () => number;
 
   readonly #threadWatchers = new Map<string, () => void>();
-  readonly #threadTitles = new Map<string, string>();
   readonly #creatingThreads = new Map<string, Promise<string>>();
   readonly #escalating = new Map<string, Promise<EscalateResult>>();
   /** Replies claimed or failed but not delivered. Thread cursors never move past them. */
@@ -213,7 +214,7 @@ export class ColibriCoordinator {
   async sendDirect(
     channelRef: string,
     message: RichMessage,
-    options: { parent?: { did: string; rkey: string }; files?: File[] } = {},
+    options: { parent?: { did: string; rkey: string }; files?: OutgoingFile[] } = {},
   ): Promise<string> {
     const { rkey } = await this.#client.sendViaOutbox({
       channelRef,
@@ -350,7 +351,7 @@ export class ColibriCoordinator {
 
     const [first, ...rest] = chunkMarkdownMessages(body, undefined, { header });
     if (!first) throw new Error("an escalation needs a reason");
-    const escalationRkey = await this.sendDirect(channel.ref, first);
+    const escalationRkey = await this.sendDirect(channel.ref, first, { files: input.files });
 
     const escalation: EscalationRecord = {
       escalationRkey,
@@ -437,7 +438,7 @@ export class ColibriCoordinator {
   async #sendAll(
     channelRef: string,
     messages: readonly RichMessage[],
-    options: { parent?: { did: string; rkey: string }; files?: File[] } = {},
+    options: { parent?: { did: string; rkey: string }; files?: OutgoingFile[] } = {},
   ): Promise<string[]> {
     const rkeys: string[] = [];
     for (const [index, message] of messages.entries()) {
@@ -534,7 +535,6 @@ export class ColibriCoordinator {
   #bindThread(thread: ThreadInfo): boolean {
     const target = this.#targetOfThread(thread);
     if (!target || !this.#isActive(target)) return false;
-    this.#threadTitles.set(thread.space, thread.name);
 
     const bound = target.record.threadSpaceRef;
     if (bound !== null) {
@@ -555,7 +555,6 @@ export class ColibriCoordinator {
 
   #forgetThread(threadRef: string): void {
     this.#unwatchThread(threadRef);
-    this.#threadTitles.delete(threadRef);
     const escalation = this.#store.findEscalationByThread(threadRef);
     if (escalation) this.#store.bindEscalationThread(escalation.escalationRkey, null);
     const anchor = this.#store.findAnchorByThread(threadRef);
@@ -820,7 +819,7 @@ export class ColibriCoordinator {
 
     let rejected = false;
     try {
-      const match = { ...found, displayLocation: await this.#displayLocation(found, message) };
+      const match = { ...found, displayLocation: displayLocation(found) };
       const result = await this.#onInboundReply(match, message);
       if (result?.outcome === "validation_error") {
         rejected = true;
@@ -883,25 +882,6 @@ export class ColibriCoordinator {
     return null;
   }
 
-  /** Never looks up a thread as a channel: the AppView has no channel view for it. */
-  async #displayLocation(match: UnlocatedMatch, message: IncomingMessage): Promise<string> {
-    const { channelRef } = message;
-    const record = match.kind === "escalation" ? match.escalation : match.anchor;
-    if (!isThreadSpace(channelRef)) return `#${record.channelName}`;
-
-    let title = this.#threadTitles.get(channelRef);
-    if (title === undefined && match.kind === "status") title = match.anchor.threadTitle ?? undefined;
-    if (title === undefined) {
-      try {
-        title = (await this.#client.getThread(channelRef)).name;
-        this.#threadTitles.set(channelRef, title);
-      } catch (error) {
-        this.#logger.warn("couldn't read a thread's title", fields(error, { thread: channelRef }));
-      }
-    }
-    return `#${record.channelName} › ${title ?? "thread"}`;
-  }
-
   /** Reactions are a courtesy. They neither delay nor fail what they acknowledge. */
   #react(target: { space: string; did: string; rkey: string }): void {
     this.#background("add a reaction", this.#client.react(target, DONE_EMOJI));
@@ -927,6 +907,10 @@ const targetOf = (match: UnlocatedMatch): Target =>
   match.kind === "escalation"
     ? { kind: "escalation", record: match.escalation }
     : { kind: "status", record: match.anchor };
+
+/** Channel name only: omits thread titles so auto-titled Colibri threads don't bloat prompts. */
+const displayLocation = (match: UnlocatedMatch): string =>
+  `#${match.kind === "escalation" ? match.escalation.channelName : match.anchor.channelName}`;
 
 const threadTitle = (text: string): string => {
   const firstLine = text.trim().split("\n")[0]?.trim();

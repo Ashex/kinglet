@@ -598,12 +598,12 @@ describe("messages for the agent", () => {
     );
     await t.answer("The *second*");
     expect(t.bbSide.sent).toEqual([
-      {
+      expect.objectContaining({
         threadId: "thread-7",
         text: expect.stringMatching(
           /^\[Colibri reply from @alice\.test in #escalations\] Re: escalation .+\n\nThe \*second\*$/,
         ),
-      },
+      }),
     ]);
     expect(t.harness.inspection.sdk.callsTo("threads.send")[0]?.[0]).toMatchObject({
       mode: "auto",
@@ -678,5 +678,93 @@ describe("messages for the agent", () => {
     t.bbSide.sendError = httpError(404);
     await t.answer("Hello?");
     expect(t.colibri.sent.at(-1)?.text).toBe("This agent's thread no longer exists in BB.");
+  });
+
+  it("downloads inbound images and binaries and forwards them as native BB localImage and localFile parts", async () => {
+    const t = await setup();
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x02]);
+    const pdf = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37]);
+    const fakePng = new TextEncoder().encode("not really a png");
+    const pngUrl = "https://api.colibri.social/xrpc/social.colibri.beta.blob.get?did=d&cid=png&sig=1";
+    const pdfUrl = "https://api.colibri.social/xrpc/social.colibri.beta.blob.get?did=d&cid=pdf&sig=1";
+    const spoofUrl = "https://api.colibri.social/xrpc/social.colibri.beta.blob.get?did=d&cid=spoof&sig=1";
+    const brokenUrl = "https://api.colibri.social/xrpc/social.colibri.beta.blob.get?did=d&cid=404&sig=1";
+    t.colibri.putBlob(pngUrl, png);
+    t.colibri.putBlob(pdfUrl, pdf);
+    t.colibri.putBlob(spoofUrl, fakePng);
+
+    await t.harness.behavior.callAgentTool(
+      "kinglet_escalate",
+      { reason: "Send screenshot" },
+      { threadId: "thread-7", projectId: "project-1" },
+    );
+    await t.answer("", {
+      attachments: [
+        {
+          url: pngUrl,
+          name: "bug.png",
+          mimeType: "image/png",
+          size: png.length,
+          width: 100,
+          height: 50,
+          spoiler: false,
+          alt: "Broken modal",
+        },
+        {
+          url: pdfUrl,
+          name: "spec.pdf",
+          mimeType: "application/pdf",
+          size: pdf.length,
+          width: null,
+          height: null,
+          spoiler: false,
+          alt: null,
+        },
+        {
+          url: spoofUrl,
+          name: "fake.png",
+          mimeType: "image/png",
+          size: fakePng.length,
+          width: null,
+          height: null,
+          spoiler: false,
+          alt: null,
+        },
+        {
+          url: brokenUrl,
+          name: "missing.zip",
+          mimeType: "application/zip",
+          size: 10,
+          width: null,
+          height: null,
+          spoiler: false,
+          alt: null,
+        },
+      ],
+    });
+
+    expect(t.bbSide.uploaded).toHaveLength(3);
+    expect(t.bbSide.sent).toHaveLength(1);
+    const [delivered] = t.bbSide.sent;
+    expect(delivered?.text).toContain("[Image alt (bug.png): Broken modal]");
+    expect(delivered?.text).toContain("(attachment missing.zip unavailable:");
+    expect(delivered?.input).toEqual([
+      expect.objectContaining({ type: "text" }),
+      { type: "localImage", path: "uploads/1-bug.png", sourceProjectId: "project-1" },
+      {
+        type: "localFile",
+        path: "uploads/2-spec.pdf",
+        name: "spec.pdf",
+        mimeType: "application/pdf",
+        sizeBytes: pdf.length,
+        sourceProjectId: "project-1",
+      },
+      // Spoofed image/png fails magic-byte verification and stays a file rather than localImage.
+      expect.objectContaining({
+        type: "localFile",
+        path: "uploads/3-fake.png",
+        sourceProjectId: "project-1",
+      }),
+    ]);
   });
 });

@@ -22,6 +22,7 @@ import {
   renderQuestions,
 } from "./answers.js";
 import { codeBlock, excerpt, literal } from "./markdown.js";
+import { stageBbInboundAttachments } from "./media.js";
 import {
   type ColibriRuntime,
   type InboundHandler,
@@ -249,11 +250,20 @@ export class InteractionBridge implements InboundHandler {
     match: InboundMatch,
     message: IncomingMessage,
   ): Promise<InboundReplyResult> {
+    const projectId =
+      match.kind === "escalation" ? projectIdFromMetadata(match.escalation.metadataJson) : null;
+    const { parts, notes } = await stageBbInboundAttachments(
+      this.#runtime,
+      threadId,
+      projectId,
+      message.attachments,
+    );
+    const text = formatInboundPrompt(match, message, { attachmentNotes: notes });
     try {
       await this.#runtime.bb.sdk.threads.send({
         threadId,
         mode: "auto",
-        input: [{ type: "text", text: formatInboundPrompt(match, message), mentions: [] }],
+        input: [{ type: "text", text, mentions: [] }, ...parts],
       });
     } catch (error) {
       if (statusOf(error) !== 404) throw error;
@@ -360,6 +370,25 @@ const isApproval = (payload: Interaction["payload"]): payload is ApprovalPayload
 
 const isQuestion = (payload: Interaction["payload"]): payload is QuestionPayload =>
   payload.kind === "user_question";
+
+function projectIdFromMetadata(metadataJson: string | null): string | null {
+  if (!metadataJson) return null;
+  try {
+    const parsed: unknown = JSON.parse(metadataJson);
+    if (
+      typeof parsed === "object" &&
+      parsed !== null &&
+      "projectId" in parsed &&
+      typeof parsed.projectId === "string" &&
+      parsed.projectId !== ""
+    ) {
+      return parsed.projectId;
+    }
+  } catch {
+    // Ignore malformed metadata.
+  }
+  return null;
+}
 
 /** BB's HTTP status for a failed request. */
 const statusOf = (error: unknown): unknown =>

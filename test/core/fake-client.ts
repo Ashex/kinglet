@@ -4,12 +4,22 @@ import type {
   ColibriClientLike,
   CoordinatorLiveEvent,
   CoreLogger,
+  DownloadAttachmentOptions,
+  DownloadedAttachment,
+  IncomingAttachment,
   IncomingMessage,
   MemberInfo,
   MessageAnchor,
   OutgoingMessage,
   RoleInfo,
   ThreadInfo,
+} from "../../src/core/index.js";
+import {
+  MAX_ATTACHMENTS_PER_MESSAGE,
+  MAX_INBOUND_FILE_BYTES,
+  detectMimeType,
+  formatByteSize,
+  sanitizeFilename,
 } from "../../src/core/index.js";
 
 export const SPACE = "did:plc:space";
@@ -70,6 +80,7 @@ export class FakeColibri implements ColibriClientLike {
   threadGate: Promise<void> = Promise.resolve();
 
   readonly #messages = new Map<string, IncomingMessage[]>();
+  readonly #blobs = new Map<string, Uint8Array>();
   readonly #messageListeners = new Set<(message: IncomingMessage) => void>();
   readonly #liveListeners = new Set<(event: CoordinatorLiveEvent) => void>();
   readonly #epochListeners = new Set<(epoch: number) => void>();
@@ -82,12 +93,18 @@ export class FakeColibri implements ColibriClientLike {
 
   // Test controls ------------------------------------------------------------
 
+  /** Registers fake bytes downloadable for an attachment URL. */
+  putBlob(url: string, data: Uint8Array): void {
+    this.#blobs.set(url, data);
+  }
+
   /** Writes a message as a person, without a live event. */
   say(
     where: string,
     authorDid: string,
     text: string,
     parent?: { did: string; rkey: string },
+    attachments: IncomingAttachment[] = [],
   ): IncomingMessage {
     const rkey = this.nextKey();
     const message: IncomingMessage = {
@@ -101,7 +118,8 @@ export class FakeColibri implements ColibriClientLike {
       createdAt: "2026-01-01T00:00:00.000Z",
       parentRkey: parent?.rkey ?? null,
       parentAuthorDid: parent?.did ?? null,
-      attachmentCount: 0,
+      attachmentCount: attachments.length,
+      attachments,
       bridged: false,
     };
     this.#messages.set(where, [...(this.#messages.get(where) ?? []), message]);
@@ -135,12 +153,31 @@ export class FakeColibri implements ColibriClientLike {
 
   async sendViaOutbox(message: OutgoingMessage): Promise<{ rkey: string }> {
     this.#maybeFail("sendViaOutbox");
-    if (message.text.trim() === "" || bytes(message.text) > 2048) {
+    const hasFiles = (message.files?.length ?? 0) > 0;
+    if ((!hasFiles && message.text.trim() === "") || bytes(message.text) > 2048) {
       throw new Error("InvalidRequest: message text");
+    }
+    if ((message.files?.length ?? 0) > MAX_ATTACHMENTS_PER_MESSAGE) {
+      throw new Error("InvalidRequest: too many attachments");
     }
     const { rkey } = this.say(message.channelRef, BOT, message.text, message.parent);
     this.sent.push({ ...message, rkey });
     return { rkey };
+  }
+
+  async downloadAttachment(
+    attachment: IncomingAttachment,
+    options: DownloadAttachmentOptions = {},
+  ): Promise<DownloadedAttachment> {
+    this.#maybeFail("downloadAttachment");
+    const maxBytes = options.maxBytes ?? MAX_INBOUND_FILE_BYTES;
+    const data = this.#blobs.get(attachment.url);
+    if (!data) throw new Error(`attachment download failed (HTTP 404)`);
+    if (data.byteLength > maxBytes) {
+      throw new Error(`attachment exceeds ${formatByteSize(maxBytes)} limit`);
+    }
+    const mimeType = detectMimeType(data, attachment.name, attachment.mimeType);
+    return { bytes: data, mimeType, name: sanitizeFilename(attachment.name, mimeType) };
   }
 
   async react(target: MessageAnchor, emoji: string): Promise<void> {

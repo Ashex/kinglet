@@ -1,6 +1,11 @@
 import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import type { EscalationSeverity, RichPart } from "../core/index.js";
+import {
+  type EscalationSeverity,
+  MAX_ATTACHMENTS_PER_MESSAGE,
+  type RichPart,
+} from "../core/index.js";
 import { errorMessage } from "./files.js";
+import { type FileAttachmentInput, loadOmpOutgoingFiles } from "./media.js";
 import type { OmpRuntime } from "./runtime.js";
 import { TOOL_NAMES } from "./runtime.js";
 
@@ -24,6 +29,7 @@ interface PostStatusParams {
   followUpTo?: string | undefined;
   threadTitle?: string | undefined;
   channel?: string | undefined;
+  files?: FileAttachmentInput[] | undefined;
 }
 
 interface EscalateParams {
@@ -33,6 +39,7 @@ interface EscalateParams {
   tagUsers?: string[] | undefined;
   tagRoles?: string[] | undefined;
   channel?: string | undefined;
+  files?: FileAttachmentInput[] | undefined;
 }
 
 interface ResolveParams {
@@ -50,6 +57,18 @@ export function registerTools(pi: ExtensionAPI, runtime: OmpRuntime): void {
   const { zod: z } = pi;
   const text = (maxLength: number) => z.string().max(maxLength).regex(/\S/, "must not be blank");
   const names = () => z.array(text(256)).max(20).optional();
+  const files = () =>
+    z
+      .array(
+        z.object({
+          path: text(1_024).describe("Workspace file path"),
+          alt: text(1_000).optional().describe("Alt text for images"),
+          spoiler: z.boolean().optional(),
+        }),
+      )
+      .max(MAX_ATTACHMENTS_PER_MESSAGE)
+      .optional()
+      .describe("Local files or images to attach");
 
   pi.registerTool({
     ...PRESENTATION,
@@ -58,21 +77,19 @@ export function registerTools(pi: ExtensionAPI, runtime: OmpRuntime): void {
     description:
       "Post a progress update to the project's Colibri channel, for the people who follow this work.",
     parameters: z.object({
-      summary: text(2_000).describe("The outcome, in one or two sentences of markdown"),
+      summary: text(2_000).describe("Outcome in 1-2 sentences of markdown"),
       details: text(20_000)
         .optional()
-        .describe("Supporting markdown. Goes into the thread under the update"),
-      phase: text(80).optional().describe("Short name of the phase of work, such as Tests"),
-      followUp: z
-        .boolean()
-        .optional()
-        .describe("Post into the thread of your latest update instead of the channel"),
-      followUpTo: text(64).optional().describe("Post into the thread of the update with this key"),
-      threadTitle: text(128).optional().describe("Title for the thread, if this post opens one"),
-      channel: text(512).optional().describe("Channel to use instead of the project's"),
+        .describe("Supporting markdown posted in the update's thread"),
+      phase: text(80).optional().describe("Short phase label, e.g. Tests"),
+      followUp: z.boolean().optional().describe("Post into your latest update's thread"),
+      followUpTo: text(64).optional().describe("Post into the thread of this update key"),
+      threadTitle: text(128).optional().describe("Thread title when opening a thread"),
+      channel: text(512).optional().describe("Override channel"),
+      files: files(),
     }),
     execute: (_id, params, _signal, _onUpdate, ctx) =>
-      reported(ctx, () => postStatus(runtime, params as PostStatusParams)),
+      reported(ctx, () => postStatus(runtime, ctx, params as PostStatusParams)),
   });
 
   pi.registerTool({
@@ -82,17 +99,18 @@ export function registerTools(pi: ExtensionAPI, runtime: OmpRuntime): void {
     description:
       "Ask people in Colibri for a decision you can't make. Their reply arrives as a message in this session.",
     parameters: z.object({
-      reason: text(6_000).describe("Why you can't continue without a person, in markdown"),
+      reason: text(6_000).describe("Why human input is needed, in markdown"),
       question: text(4_000)
         .optional()
-        .describe("One question that can be answered in a sentence, with options and your pick"),
+        .describe("One clear question with options and recommendation"),
       severity: z.enum(SEVERITIES).optional().describe("Defaults to warning"),
-      tagUsers: names().describe("Handles or DIDs to tag instead of the default people"),
-      tagRoles: names().describe("Role names to tag instead of the default roles"),
-      channel: text(512).optional().describe("Channel to use instead of the escalations channel"),
+      tagUsers: names().describe("Override handles or DIDs to tag"),
+      tagRoles: names().describe("Override role names to tag"),
+      channel: text(512).optional().describe("Override escalations channel"),
+      files: files(),
     }),
     execute: (_id, params, _signal, _onUpdate, ctx) =>
-      reported(ctx, () => escalate(runtime, params as EscalateParams)),
+      reported(ctx, () => escalate(runtime, ctx, params as EscalateParams)),
   });
 
   pi.registerTool({
@@ -101,8 +119,8 @@ export function registerTools(pi: ExtensionAPI, runtime: OmpRuntime): void {
     label: "Kinglet Resolve",
     description: "Close one of this session's Colibri escalations once its question is settled.",
     parameters: z.object({
-      escalationRkey: text(64).describe("The key that kinglet_escalate returned"),
-      note: text(4_000).optional().describe("How it was settled, in markdown"),
+      escalationRkey: text(64).describe("Key returned by kinglet_escalate"),
+      note: text(4_000).optional().describe("Short resolution note"),
     }),
     execute: (_id, params, _signal, _onUpdate, ctx) =>
       reported(ctx, () => resolve(runtime, params as ResolveParams)),
@@ -126,8 +144,15 @@ async function reported(
   }
 }
 
-async function postStatus(runtime: OmpRuntime, params: PostStatusParams): Promise<Report> {
-  const { summary, details, phase, followUp, followUpTo, threadTitle, channel } = params;
+async function postStatus(
+  runtime: OmpRuntime,
+  ctx: ExtensionContext,
+  params: PostStatusParams,
+): Promise<Report> {
+  const { summary, details, phase, followUp, followUpTo, threadTitle, channel, files } = params;
+  const loadedFiles = files?.length
+    ? loadOmpOutgoingFiles(ctx.cwd, runtime.session?.attachmentsDirIfExists() ?? null, files)
+    : [];
   const header: RichPart[] = phase ? ["**", { kind: "text", label: phase.trim() }, "**"] : [];
   const isFollowUp = followUp || followUpTo !== undefined;
 
@@ -138,12 +163,17 @@ async function postStatus(runtime: OmpRuntime, params: PostStatusParams): Promis
     ...(followUpTo ? { followUpTo } : {}),
     ...(threadTitle ? { threadTitle } : {}),
     ...(channel ? { channel } : {}),
+    ...(loadedFiles.length > 0 ? { files: loadedFiles } : {}),
   });
 
+  const fileNote =
+    loadedFiles.length > 0
+      ? ` (${loadedFiles.length} file${loadedFiles.length === 1 ? "" : "s"})`
+      : "";
   const lines = [
     post.kind === "follow_up"
-      ? `Posted in the thread of update ${post.anchorRkey}.`
-      : `Posted update ${post.anchorRkey}.`,
+      ? `Posted in the thread of update ${post.anchorRkey}${fileNote}.`
+      : `Posted update ${post.anchorRkey}${fileNote}.`,
   ];
   if (details && !isFollowUp) {
     try {
@@ -164,8 +194,15 @@ async function postStatus(runtime: OmpRuntime, params: PostStatusParams): Promis
   return { text: lines.join(" "), details: { kind, anchorRkey, channelRef } };
 }
 
-async function escalate(runtime: OmpRuntime, params: EscalateParams): Promise<Report> {
-  const { reason, question, severity, tagUsers, tagRoles, channel } = params;
+async function escalate(
+  runtime: OmpRuntime,
+  ctx: ExtensionContext,
+  params: EscalateParams,
+): Promise<Report> {
+  const { reason, question, severity, tagUsers, tagRoles, channel, files } = params;
+  const loadedFiles = files?.length
+    ? loadOmpOutgoingFiles(ctx.cwd, runtime.session?.attachmentsDirIfExists() ?? null, files)
+    : [];
   const { escalation, warnings } = await runtime.escalate({
     kind: "agent_escalation",
     severity: severity ?? "warning",
@@ -174,6 +211,7 @@ async function escalate(runtime: OmpRuntime, params: EscalateParams): Promise<Re
     ...(tagUsers ? { mentionUsers: tagUsers } : {}),
     ...(tagRoles ? { mentionRoles: tagRoles } : {}),
     ...(channel ? { channel } : {}),
+    ...(loadedFiles.length > 0 ? { files: loadedFiles } : {}),
   });
 
   const { allowedResponders, allowedResponderRoles } = runtime.config;

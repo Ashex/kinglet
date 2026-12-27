@@ -19,6 +19,7 @@ import {
 } from "../core/index.js";
 import { errorMessage } from "./files.js";
 import { codeBlock, excerpt, literal } from "./markdown.js";
+import { stageOmpInboundAttachments } from "./media.js";
 import type { Connection, OmpRuntime } from "./runtime.js";
 
 export const RESOLVED_IN_OMP = "Resolved in OMP.";
@@ -200,11 +201,11 @@ export class OmpInteractions {
     connection: Connection,
     ctx: ExtensionContext,
   ): Promise<InboundReplyResult> {
-    if (match.kind === "status") return this.#sendToAgent(match, message);
+    if (match.kind === "status") return this.#sendToAgent(match, message, connection);
     const { escalation } = match;
     switch (escalation.kind) {
       case "agent_escalation":
-        return this.#sendToAgent(match, message);
+        return this.#sendToAgent(match, message, connection);
       case "omp_approval":
         return this.#answerApproval(escalation, message, connection, ctx);
       case "omp_plan_review":
@@ -294,8 +295,19 @@ export class OmpInteractions {
    * only returns after the whole turn. Until then the reply would count as
    * undelivered, so a crash would repeat it and catching up on others would wait.
    */
-  async #sendToAgent(match: InboundMatch, message: IncomingMessage): Promise<InboundReplyResult> {
-    const text = formatInboundPrompt(match, message);
+  async #sendToAgent(
+    match: InboundMatch,
+    message: IncomingMessage,
+    connection: Connection,
+  ): Promise<InboundReplyResult> {
+    const { images, notes } = await stageOmpInboundAttachments(
+      connection.client,
+      this.#runtime.session,
+      message,
+      (msg, fields) => this.#runtime.logger.warn(msg, fields),
+    );
+    const text = formatInboundPrompt(match, message, { attachmentNotes: notes });
+    const payload = images.length > 0 ? [{ type: "text" as const, text }, ...images] : text;
     let admit = () => {};
     const admitted = new Promise<void>((resolve) => {
       admit = resolve;
@@ -303,7 +315,7 @@ export class OmpInteractions {
     const delivery: Delivery = { text, prepared: false, admit };
     this.#deliveries.add(delivery);
     try {
-      await Promise.race([this.#pi.sendUserMessage(text, { deliverAs: "aside" }), admitted]);
+      await Promise.race([this.#pi.sendUserMessage(payload, { deliverAs: "aside" }), admitted]);
       return { outcome: "delivered" };
     } catch (error) {
       this.#hasUndelivered = true;

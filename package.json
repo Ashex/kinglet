@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-kinglet",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Post agent status updates to Colibri project channels and answer escalations directly from chat, from BB or standalone OMP.",
   "license": "MPL-2.0",
   "repository": {

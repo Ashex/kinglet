@@ -92,6 +92,44 @@ describe("sendViaOutbox", () => {
     expect(outbox.entries()).toEqual([]);
   });
 
+  it("passes attached files, alt text and spoiler flag through the outbox", async () => {
+    const uploaded: unknown[] = [];
+    const sent: unknown[] = [];
+    const outbox = new Outbox({
+      target: {
+        uploadBlob: async (file: File) => {
+          uploaded.push({ name: file.name, type: file.type, size: file.size });
+          return {
+            url: "https://api.colibri.social/xrpc/social.colibri.beta.blob.get?did=did:plc:bot&cid=bafy1",
+            name: file.name,
+            mimeType: file.type,
+            size: file.size,
+          };
+        },
+        sendMessage: async (input: unknown) => {
+          sent.push(input);
+          return view({ rkey: "3kwithfile" });
+        },
+      } as unknown as Target,
+    });
+    const sdk = { did: BOT, outbox, close: () => outbox.dispose() };
+    const client = adaptColibriClient(sdk as unknown as ColibriClient);
+    const png = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])], "shot.png", {
+      type: "image/png",
+    });
+
+    const { rkey } = await client.sendViaOutbox({
+      channelRef: PROJECT,
+      text: "see attached",
+      files: [{ file: png, alt: "UI preview", spoiler: true }],
+    });
+    expect(rkey).toBe("3kwithfile");
+    expect(uploaded).toEqual([{ name: "shot.png", type: "image/png", size: 8 }]);
+    expect(sent[0]).toMatchObject({
+      attachments: [expect.objectContaining({ name: "shot.png", alt: "UI preview", spoiler: true })],
+    });
+  });
+
   it("rejects sends that are still waiting when the client closes", async () => {
     const { client } = setup(() => new Promise(() => {}));
     const sending = client.sendViaOutbox({ channelRef: PROJECT, text: "hi" });
@@ -156,6 +194,158 @@ describe("toIncomingMessage", () => {
     expect(toIncomingMessage(view({ placement: "3kmoved" })).placement).toBe("3kmoved");
     expect(toIncomingMessage(view()).placement).toBe("3kmsg");
   });
+
+  it("preserves attachment metadata from MessageView", () => {
+    const incoming = toIncomingMessage(
+      view({
+        attachments: [
+          {
+            url: "https://api.colibri.social/xrpc/social.colibri.beta.blob.get?did=did:plc:alice&cid=bafy1&sig=abc",
+            name: "screen.png",
+            mimeType: "image/png",
+            size: 1234,
+            width: 800,
+            height: 600,
+            spoiler: false,
+            alt: "Dashboard",
+          },
+        ],
+      }),
+    );
+    expect(incoming.attachmentCount).toBe(1);
+    expect(incoming.attachments).toEqual([
+      {
+        url: "https://api.colibri.social/xrpc/social.colibri.beta.blob.get?did=did:plc:alice&cid=bafy1&sig=abc",
+        name: "screen.png",
+        mimeType: "image/png",
+        size: 1234,
+        width: 800,
+        height: 600,
+        spoiler: false,
+        alt: "Dashboard",
+      },
+    ]);
+  });
+});
+
+describe("downloadAttachment", () => {
+  const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const baseAttachment = (url: string) => ({
+    url,
+    name: "shot.png",
+    mimeType: "image/png",
+    size: PNG.length,
+    width: null,
+    height: null,
+    spoiler: false,
+    alt: null,
+  });
+
+  it("downloads signed AppView blob links directly with redirect disabled", async () => {
+    const calls: { url: string; redirect?: RequestRedirect }[] = [];
+    const fakeFetch: typeof fetch = async (input, init) => {
+      calls.push({ url: String(input), redirect: init?.redirect });
+      return new Response(PNG, { headers: { "content-type": "image/png" } });
+    };
+    const fetchHandler = vi.fn();
+    const sdk = {
+      did: BOT,
+      transport: {
+        appView: "https://api.colibri.social",
+        appViewDid: "did:web:api.colibri.social",
+        session: { fetchHandler },
+      },
+    };
+    const client = adaptColibriClient(sdk as unknown as ColibriClient, { fetch: fakeFetch });
+    const url =
+      "https://api.colibri.social/xrpc/social.colibri.beta.blob.get?did=did:plc:alice&cid=bafy1&space=at:space/s&sig=ok";
+
+    const result = await client.downloadAttachment(baseAttachment(url));
+    expect(result).toEqual({ bytes: PNG, mimeType: "image/png", name: "shot.png" });
+    expect(calls).toEqual([{ url, redirect: "error" }]);
+    expect(fetchHandler).not.toHaveBeenCalled();
+  });
+
+  it("falls back to bounded, abortable session fetchHandler when a signed link expires or has no sig", async () => {
+    const calls: { path: string; proxy: string | null; hasSignal: boolean }[] = [];
+    const fetchHandler = vi.fn(async (path: string, init: RequestInit) => {
+      calls.push({
+        path,
+        proxy: new Headers(init.headers).get("atproto-proxy"),
+        hasSignal: init.signal instanceof AbortSignal,
+      });
+      return new Response(PNG, { headers: { "content-type": "image/png" } });
+    });
+    const fakeFetch: typeof fetch = async () => new Response("expired", { status: 403 });
+    const sdk = {
+      did: BOT,
+      transport: {
+        appView: "https://api.colibri.social",
+        appViewDid: "did:web:api.colibri.social",
+        session: { fetchHandler },
+      },
+    };
+    const client = adaptColibriClient(sdk as unknown as ColibriClient, { fetch: fakeFetch });
+
+    const expired =
+      "https://api.colibri.social/xrpc/social.colibri.beta.blob.get?did=did:plc:alice&cid=bafy1&space=at:space/did:plc:s/t/k&sig=old";
+    expect((await client.downloadAttachment(baseAttachment(expired))).bytes).toEqual(PNG);
+
+    const unsigned = "/xrpc/social.colibri.beta.blob.get?did=did:plc:alice&cid=bafy2";
+    expect((await client.downloadAttachment(baseAttachment(unsigned))).bytes).toEqual(PNG);
+    expect(calls).toEqual([
+      {
+        path: "/xrpc/social.colibri.beta.blob.get?did=did%3Aplc%3Aalice&cid=bafy1&space=at%3Aspace%2Fdid%3Aplc%3As%2Ft%2Fk",
+        proxy: "did:web:api.colibri.social#colibri_appview",
+        hasSignal: true,
+      },
+      {
+        path: "/xrpc/social.colibri.beta.blob.get?did=did%3Aplc%3Aalice&cid=bafy2",
+        proxy: "did:web:api.colibri.social#colibri_appview",
+        hasSignal: true,
+      },
+    ]);
+
+    // Streaming byte cap also applies on the authenticated fallback path.
+    fetchHandler.mockResolvedValueOnce(new Response(new Uint8Array(100)));
+    await expect(
+      client.downloadAttachment({ ...baseAttachment(unsigned), size: null }, { maxBytes: 50 }),
+    ).rejects.toThrow("exceeds");
+  });
+
+  it("refuses attachments hosted on untrusted origins (SSRF guard)", async () => {
+    const fakeFetch = vi.fn();
+    const sdk = { did: BOT, transport: { appView: "https://api.colibri.social" } };
+    const client = adaptColibriClient(sdk as unknown as ColibriClient, {
+      fetch: fakeFetch as unknown as typeof fetch,
+    });
+
+    await expect(
+      client.downloadAttachment(baseAttachment("http://127.0.0.1:8080/secret")),
+    ).rejects.toThrow("untrusted origin");
+    await expect(
+      client.downloadAttachment(baseAttachment("https://evil.example/blob.png")),
+    ).rejects.toThrow("untrusted origin");
+    expect(fakeFetch).not.toHaveBeenCalled();
+  });
+
+  it("enforces maxBytes before and during download", async () => {
+    const fakeFetch = vi.fn(async () => new Response(new Uint8Array(100)));
+    const sdk = { did: BOT, transport: { appView: "https://api.colibri.social" } };
+    const client = adaptColibriClient(sdk as unknown as ColibriClient, {
+      fetch: fakeFetch as unknown as typeof fetch,
+    });
+    const url = "https://api.colibri.social/xrpc/social.colibri.beta.blob.get?did=d&cid=c&sig=s";
+
+    await expect(
+      client.downloadAttachment({ ...baseAttachment(url), size: 500 }, { maxBytes: 50 }),
+    ).rejects.toThrow("exceeds");
+    expect(fakeFetch).not.toHaveBeenCalled();
+
+    await expect(
+      client.downloadAttachment({ ...baseAttachment(url), size: null }, { maxBytes: 50 }),
+    ).rejects.toThrow("exceeds");
+  });
 });
 
 describe("formatInboundPrompt", () => {
@@ -187,5 +377,8 @@ describe("formatInboundPrompt", () => {
     const prompt = formatInboundPrompt(match("#proj-foo"), message);
     expect(prompt).toContain(`from ${ALICE} in`);
     expect(prompt).toContain("1 attachment, not included here");
+    expect(formatInboundPrompt(match("#proj-foo"), message, { attachmentNotes: [] })).not.toContain(
+      "not included here",
+    );
   });
 });

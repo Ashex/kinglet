@@ -497,7 +497,7 @@ describe("threads people open", () => {
     expect(store.getAnchor(anchorRkey)?.threadSpaceRef).toBe(thread.space);
     expect(matchOf(0)).toMatchObject({
       via: "thread",
-      displayLocation: "#proj-foo › About_this",
+      displayLocation: "#proj-foo",
     });
 
     client.emitMessage(client.say(thread.space, ALICE, "second"));
@@ -588,22 +588,24 @@ describe("threads people open", () => {
     expect(second.threadSpaceRef).not.toBe(first.threadSpaceRef);
   });
 
-  it("names a thread's place without a channel lookup, also after a restart", async () => {
+  it("uses the channel name for thread replies without thread or channel lookups", async () => {
     const before = coordinator();
     const { escalationRkey } = (await before.escalate(escalation())).escalation;
     const thread = client.openThread(ESCALATIONS, escalationRkey, "Decision");
     await before.handleLiveEvent({ $type: "threadEvent", event: "create", thread });
 
     const channelLookup = vi.spyOn(client, "canInChannel");
+    const threadLookup = vi.spyOn(client, "getThread");
     const after = coordinator();
     await after.handleIncomingMessage(client.say(thread.space, ALICE, "one"));
     client.threads = [];
     await coordinator().handleIncomingMessage(client.say(thread.space, ALICE, "two"));
     expect([matchOf(0), matchOf(1)].map((match) => match.displayLocation)).toEqual([
-      "#escalations › Decision",
-      "#escalations › thread",
+      "#escalations",
+      "#escalations",
     ]);
     expect(channelLookup).not.toHaveBeenCalled();
+    expect(threadLookup).not.toHaveBeenCalled();
   });
 });
 

@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, readdirSync, statSync, utimesSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { EscalationRecord, StatusAnchorRecord } from "../../src/core/index.js";
@@ -297,6 +297,37 @@ describe("session files", () => {
     expect(branched.coordinator.claimReply("r")).toBe(false);
     expect(branched.coordinator.getAnchor("b")).not.toBeNull();
     expect(branched.kv.get(CATCH_UP)).toBe("cursor");
+  });
+
+  it("moves, prunes, and cleans up session attachment directories", () => {
+    const { baseDir } = tempHome();
+    const session = open(baseDir, "s1");
+    const attDir = session.attachmentsDir();
+    writeFileSync(join(attDir, "pic.png"), "png");
+    session.moveTo("s2");
+    expect(existsSync(attDir)).toBe(false);
+    const moved = join(baseDir, "sessions", "s2.attachments");
+    expect(existsSync(join(moved, "pic.png"))).toBe(true);
+    session.release();
+
+    const farFuture = () => Date.now() + 31 * 86_400_000;
+    expect(pruneStaleSessions(baseDir, undefined, farFuture)).toEqual(["s2"]);
+    expect(existsSync(moved)).toBe(false);
+
+    const ephemeral = open(baseDir, "ephem", false);
+    const tempDir = ephemeral.attachmentsDir();
+    writeFileSync(join(tempDir, "tmp.bin"), "bin");
+    expect(existsSync(tempDir)).toBe(true);
+    ephemeral.release();
+    expect(existsSync(tempDir)).toBe(false);
+
+    // If a branch target is locked by another process, attachmentsDir stays on the locked session.
+    const lockedTarget = open(baseDir, "s-locked");
+    const mover = open(baseDir, "s-origin");
+    mover.moveTo("s-locked");
+    expect(mover.attachmentsDir()).toBe(join(baseDir, "sessions", "s-origin.attachments"));
+    mover.release();
+    lockedTarget.release();
   });
 });
 

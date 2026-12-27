@@ -243,6 +243,12 @@ If `settled` rejects, also call `client.outbox.discard(ticket.seq)`. A failed se
 
 **In this repository.** `adaptColibriClient` in `src/core/client-factory.ts` races each write against its `closed` promise. `src/bb/runtime.ts` and `src/omp/runtime.ts` drain before they close.
 
+### Attachment downloads and signed links
+
+**Finding.** `attachmentView.url` points to the AppView's blob proxy (`/xrpc/social.colibri.beta.blob.get`) with a time-limited signature (`viewer`, `exp`, `sig`) so clients can load images without a bearer header (`lexicons:blob/get.json`). During offline catch-up, an older message's signed URL can be expired, and `Uploads` caps messages at 10 attachments and 75 MiB per blob (`@colibri-social/sdk/src/uploads/uploads.ts`).
+
+**In this repository.** `downloadAttachment` in `src/core/client-factory.ts` enforces that the URL matches `client.transport.appView`'s origin with `redirect: "error"`, a 30-second timeout, and a streaming byte cap (`25 MiB`), falling back to `client.transport.session.fetchHandler` with `atproto-proxy` (`appViewServiceRef`) under the same timeout and streaming cap when a signed link returns 401/403 or lacks `sig`. Outbound files flow through `outbox.enqueue({ t: "send", files: [{ file, alt?, spoiler? }] })`.
+
 ## Channels and threads
 
 ### A thread isn't a channel to `ChannelViews`

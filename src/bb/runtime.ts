@@ -64,6 +64,7 @@ export class ColibriRuntime {
   readonly logger: CoreLogger;
   readonly #deps: RuntimeDeps;
   readonly #hiddenThreads = new Set<string>();
+  readonly #threadProjects = new Map<string, string>();
   readonly #projectNames = new Map<string, string>();
   #settings: BbSettings;
   #bindings: ReadonlyMap<string, ProjectBinding>;
@@ -126,13 +127,23 @@ export class ColibriRuntime {
   // Threads and projects ------------------------------------------------------
 
   /** Remembers which threads are hidden, because `configure` isn't told. */
-  noteThread(thread: Pick<Thread, "id" | "visibility">): void {
+  noteThread(thread: Pick<Thread, "id" | "visibility"> & { projectId?: string }): void {
     if (thread.visibility === "hidden") this.#hiddenThreads.add(thread.id);
     else this.#hiddenThreads.delete(thread.id);
+    if (thread.projectId) this.#threadProjects.set(thread.id, thread.projectId);
+  }
+
+  noteThreadProject(threadId: string, projectId: string): void {
+    this.#threadProjects.set(threadId, projectId);
+  }
+
+  projectIdForThread(threadId: string): string | null {
+    return this.#threadProjects.get(threadId) ?? null;
   }
 
   forgetThread(threadId: string): void {
     this.#hiddenThreads.delete(threadId);
+    this.#threadProjects.delete(threadId);
   }
 
   isHidden(threadId: string): boolean {

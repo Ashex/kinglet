@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ToolDefinition } from "@oh-my-pi/pi-coding-agent";
@@ -528,7 +528,10 @@ describe("replies to the agent", () => {
     const { details } = await omp.call(tool, params);
     await reply(String(details[key]), "Take B");
     expect(omp.sent).toEqual([
-      { text: expect.stringMatching(/^\[Colibri reply from[\s\S]*Take B/), options: { deliverAs: "aside" } },
+      expect.objectContaining({
+        text: expect.stringMatching(/^\[Colibri reply from[\s\S]*Take B/),
+        options: { deliverAs: "aside" },
+      }),
     ]);
   });
 
@@ -596,6 +599,96 @@ describe("replies to the agent", () => {
     expect(isDelivered()).toBe(true);
     expect(colibri.reactions).toHaveLength(1);
     endTurn();
+  });
+
+  it("sends images and binaries from cwd, and refuses paths outside cwd or symlinks escaping it", async () => {
+    const { omp, colibri, home } = await started();
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x05]);
+    const shot = join(home.cwd, "shot.png");
+    writeFileSync(shot, png);
+    const outside = join(home.root, "secret.txt");
+    writeFileSync(outside, "top-secret");
+    symlinkSync(outside, join(home.cwd, "escape.txt"));
+
+    const posted = await omp.call("kinglet_post_status", {
+      summary: "Screenshot",
+      files: [{ path: "shot.png", alt: "Mockup" }],
+    });
+    expect(posted).toMatchObject({ isError: false, text: expect.stringContaining("(1 file)") });
+    expect(colibri.sent[0]?.files?.[0]).toMatchObject({
+      alt: "Mockup",
+      file: expect.objectContaining({ name: "shot.png", type: "image/png" }),
+    });
+
+    const esc = await omp.call("kinglet_escalate", {
+      reason: "Review image",
+      files: [{ path: shot }],
+    });
+    expect(esc.isError).toBe(false);
+    expect(colibri.sent.at(-1)?.files).toHaveLength(1);
+
+    for (const bad of [outside, "../secret.txt", "escape.txt"]) {
+      expect(
+        await omp.call("kinglet_post_status", { summary: "x", files: [{ path: bad }] }),
+      ).toMatchObject({ isError: true, text: expect.stringContaining("working directory") });
+    }
+  });
+
+  it("saves inbound binaries privately and inlines verified raster images into sendUserMessage", async () => {
+    const { omp, colibri, reply, home } = await started();
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x09]);
+    const pdf = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37]);
+    const pngUrl = "https://api.colibri.social/xrpc/social.colibri.beta.blob.get?did=d&cid=1&sig=s";
+    const pdfUrl = "https://api.colibri.social/xrpc/social.colibri.beta.blob.get?did=d&cid=2&sig=s";
+    colibri.putBlob(pngUrl, png);
+    colibri.putBlob(pdfUrl, pdf);
+
+    const { details } = await omp.call("kinglet_escalate", { reason: "Share design" });
+    await reply(String(details.escalationRkey), "Here it is", ALICE, undefined, [
+      {
+        url: pngUrl,
+        name: "design.png",
+        mimeType: "image/png",
+        size: png.length,
+        width: 100,
+        height: 100,
+        spoiler: false,
+        alt: "Header",
+      },
+      {
+        url: pdfUrl,
+        name: "brief.pdf",
+        mimeType: "application/pdf",
+        size: pdf.length,
+        width: null,
+        height: null,
+        spoiler: false,
+        alt: null,
+      },
+    ]);
+
+    expect(omp.sent).toHaveLength(1);
+    const content = omp.sent[0]?.content;
+    expect(Array.isArray(content)).toBe(true);
+    expect(content).toEqual([
+      {
+        type: "text",
+        text: expect.stringMatching(/\[Colibri reply from @alice\.test in #escalations\][\s\S]*Here it is[\s\S]*design\.png — alt: Header[\s\S]*brief\.pdf \(application\/pdf/),
+      },
+      {
+        type: "image",
+        data: Buffer.from(png).toString("base64"),
+        mimeType: "image/png",
+      },
+    ]);
+
+    const attDir = join(home.baseDir, "sessions", "session-1.attachments");
+    const saved = readdirSync(attDir).sort();
+    expect(saved).toHaveLength(2);
+    expect(statSync(attDir).mode & 0o777).toBe(0o700);
+    for (const file of saved) {
+      expect(statSync(join(attDir, file)).mode & 0o777).toBe(0o600);
+    }
   });
 });
 

@@ -1,12 +1,17 @@
 import {
+  chmodSync,
   closeSync,
+  existsSync,
+  mkdtempSync,
   openSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   statSync,
   writeSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { type KeyValueStore, MemoryStore } from "@colibri-social/sdk";
 import { type CoordinatorStore, InMemoryCoordinatorStore } from "../core/index.js";
@@ -273,7 +278,12 @@ const fileNameOf = (sessionId: string): string =>
 
 const sessionFiles = (baseDir: string, name: string) => {
   const base = join(sessionsDir(baseDir), name);
-  return { state: `${base}.state.json`, catchUp: `${base}.catchup.json`, lock: `${base}.lock` };
+  return {
+    state: `${base}.state.json`,
+    catchUp: `${base}.catchup.json`,
+    lock: `${base}.lock`,
+    attachments: `${base}.attachments`,
+  };
 };
 
 /** What the extension keeps for one OMP session. */
@@ -284,7 +294,13 @@ export class SessionStore {
   readonly #baseDir: string;
   readonly #now: () => number;
   #sessionId: string;
-  #files: { state: FileCoordinatorStore; kv: PrivateFileStore; lock: Lock } | null = null;
+  #files: {
+    sessionId: string;
+    state: FileCoordinatorStore;
+    kv: PrivateFileStore;
+    lock: Lock;
+  } | null = null;
+  #ephemeralAttachmentsDir: string | null = null;
 
   private constructor(
     baseDir: string,
@@ -306,7 +322,7 @@ export class SessionStore {
     const kv = new PrivateFileStore(paths.catchUp);
     this.coordinator = state;
     this.kv = kv;
-    this.#files = { state, kv, lock };
+    this.#files = { sessionId, state, kv, lock };
   }
 
   /**
@@ -345,6 +361,32 @@ export class SessionStore {
     return this.#files !== null;
   }
 
+  /** Private directory (`0700`) holding attachments received in this session. */
+  attachmentsDir(): string {
+    if (this.#files) {
+      const dir = sessionFiles(this.#baseDir, fileNameOf(this.#files.sessionId)).attachments;
+      ensurePrivateDir(dir);
+      return dir;
+    }
+    if (!this.#ephemeralAttachmentsDir) {
+      const dir = mkdtempSync(join(tmpdir(), "kinglet-att-"));
+      chmodSync(dir, 0o700);
+      this.#ephemeralAttachmentsDir = dir;
+    }
+    return this.#ephemeralAttachmentsDir;
+  }
+
+  /** Returns the session's attachment directory only if it already exists on disk. */
+  attachmentsDirIfExists(): string | null {
+    if (this.#files) {
+      const dir = sessionFiles(this.#baseDir, fileNameOf(this.#files.sessionId)).attachments;
+      return existsSync(dir) ? dir : null;
+    }
+    return this.#ephemeralAttachmentsDir && existsSync(this.#ephemeralAttachmentsDir)
+      ? this.#ephemeralAttachmentsDir
+      : null;
+  }
+
   /**
    * Follows a branch to its new session. The state moves instead of being
    * copied, or a reply could reach both sessions.
@@ -353,16 +395,29 @@ export class SessionStore {
     if (sessionId === this.#sessionId) return;
     this.#sessionId = sessionId;
     if (!this.#files) return;
+    const prevPaths = sessionFiles(this.#baseDir, fileNameOf(this.#files.sessionId));
     const paths = sessionFiles(this.#baseDir, fileNameOf(sessionId));
     const lock = acquireLock(paths.lock, this.#now);
     if (!lock) return; // The old files stay locked and in use.
     this.#files.state.moveTo(paths.state);
     this.#files.kv.moveTo(paths.catchUp);
+    if (existsSync(prevPaths.attachments) && prevPaths.attachments !== paths.attachments) {
+      try {
+        renameSync(prevPaths.attachments, paths.attachments);
+      } catch {
+        // Leave in place if another handle holds it.
+      }
+    }
     this.#files.lock.release();
     this.#files.lock = lock;
+    this.#files.sessionId = sessionId;
   }
 
   release(): void {
+    if (this.#ephemeralAttachmentsDir) {
+      rmSync(this.#ephemeralAttachmentsDir, { recursive: true, force: true });
+      this.#ephemeralAttachmentsDir = null;
+    }
     if (!this.#files) return;
     this.#files.state.close();
     this.#files.kv.close();
@@ -409,7 +464,9 @@ export function pruneStaleSessions(
     throw error;
   }
   const names = new Set(
-    entries.flatMap((entry) => /^(.+)\.(?:state|catchup)\.json$/.exec(entry)?.[1] ?? []),
+    entries.flatMap(
+      (entry) => /^(.+)\.(?:(?:state|catchup)\.json|attachments)$/.exec(entry)?.[1] ?? [],
+    ),
   );
   return [...names].filter((name) => pruneSession(sessionFiles(baseDir, name), maxAgeMs, now));
 }
@@ -420,7 +477,7 @@ function pruneSession(
   now: () => number,
 ): boolean {
   const isOld = () => {
-    const times = [paths.state, paths.catchUp].map(
+    const times = [paths.state, paths.catchUp, paths.attachments].map(
       (file) => statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? 0,
     );
     return now() - Math.max(...times) > maxAgeMs;
@@ -433,6 +490,7 @@ function pruneSession(
     if (!isOld() || countOpenEscalations(paths.state) !== 0) return false;
     rmSync(paths.state, { force: true });
     rmSync(paths.catchUp, { force: true });
+    rmSync(paths.attachments, { recursive: true, force: true });
     return true;
   } finally {
     lock.release();

@@ -16,7 +16,7 @@ Call `kinglet_post_status` when a phase of work starts, finishes, or changes dir
 - Skip routine tool calls, unstarted plans, or "still working" messages.
 - Leave out secrets, tokens, and private file contents. Everyone in the channel can read the post.
 
-Each update posts as a flat message in the channel. To add details to an update you already posted, set `followUp` (or `followUpTo`). Kinglet creates a thread under that update the first time you attach follow-up details. Post a new flat update for the next milestone.
+Each update posts as a flat message in the channel. To add details to an update you already posted, set `followUp` (or `followUpTo`). Kinglet creates a thread under that update the first time you attach follow-up details. Pass `files` (`[{ path, alt?, spoiler? }]`) to attach screenshots or binary files from the workspace or thread storage. Post a new flat update for the next milestone.
 
 ## Escalate decisions
 
@@ -25,6 +25,7 @@ Call `kinglet_escalate` when you cannot continue without a person: a missing per
 - State the reason, then ask one question that can be answered in a sentence.
 - List the options and note the one you recommend.
 - Tag the people or roles who can decide. If the result warns that a role cannot be notified, tag someone else.
+- Attach screenshots or supporting files with `files` when visual or binary context helps the decision.
 
 Continue work that does not depend on the answer, and avoid escalating the same question twice.
 

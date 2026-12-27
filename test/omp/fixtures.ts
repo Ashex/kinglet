@@ -10,7 +10,7 @@ import type {
   ToolDefinition,
 } from "@oh-my-pi/pi-coding-agent";
 import * as zod from "zod";
-import type { ConnectOptions } from "../../src/core/index.js";
+import type { ConnectOptions, IncomingAttachment } from "../../src/core/index.js";
 import { createOmpExtension } from "../../src/omp/index.js";
 import type { OmpDeps } from "../../src/omp/runtime.js";
 import { modelCatchUp } from "../core/fake-catch-up.js";
@@ -77,7 +77,7 @@ export class FakeOmp {
   readonly tools = new Map<string, ToolDefinition>();
   readonly commands = new Map<string, Command>();
   readonly logs: string[] = [];
-  readonly sent: { text: string; options: unknown }[] = [];
+  readonly sent: { text: string; content: unknown; options: unknown }[] = [];
   readonly notices: { message: string; type: string | undefined }[] = [];
   readonly statuses: (string | undefined)[] = [];
   readonly toolAnswers: [string, unknown][] = [];
@@ -107,8 +107,20 @@ export class FakeOmp {
     setActiveTools: async (names: string[]) => {
       this.activeTools = names;
     },
-    sendUserMessage: async (text: string, options: unknown) => {
-      this.sent.push({ text, options });
+    sendUserMessage: async (content: unknown, options: unknown) => {
+      const text =
+        typeof content === "string"
+          ? content
+          : Array.isArray(content)
+            ? content
+                .filter(
+                  (part): part is { type: "text"; text: string } =>
+                    typeof part === "object" && part !== null && part.type === "text",
+                )
+                .map((part) => part.text)
+                .join("\n")
+            : String(content);
+      this.sent.push({ text, content, options });
       await this.send(text);
     },
   } as unknown as ExtensionAPI;
@@ -300,10 +312,22 @@ export function install(
     texts: (where: string) =>
       colibri.sent.filter(({ channelRef }) => channelRef === where).map(({ text }) => text),
     /** A person answers a message, and OMP hears about it. */
-    async reply(parentRkey: string, text: string, author = ALICE, where?: string) {
+    async reply(
+      parentRkey: string,
+      text: string,
+      author = ALICE,
+      where?: string,
+      attachments: IncomingAttachment[] = [],
+    ) {
       const target = colibri.sent.find(({ rkey }) => rkey === parentRkey)?.channelRef ?? "";
       colibri.emitMessage(
-        colibri.say(where ?? target, author, text, { did: colibri.did, rkey: parentRkey }),
+        colibri.say(
+          where ?? target,
+          author,
+          text,
+          { did: colibri.did, rkey: parentRkey },
+          attachments,
+        ),
       );
       await settle();
     },

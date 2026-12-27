@@ -1,5 +1,5 @@
 import type { BbPluginApi, PluginThreadEventPayloads } from "@get-bb/plugin-sdk";
-import type { ConnectOptions, IncomingMessage } from "../../src/core/index.js";
+import type { ConnectOptions, IncomingAttachment, IncomingMessage } from "../../src/core/index.js";
 import { createBbPlugin } from "../../src/bb/server.js";
 import type { Interaction } from "../../src/bb/answers.js";
 import { modelCatchUp } from "../core/fake-catch-up.js";
@@ -51,14 +51,20 @@ export function colibriPlugin(colibri = new FakeColibri()) {
 export class FakeBb {
   readonly interactions = new Map<string, Interaction>();
   readonly resolved: { interactionId: string; resolution: unknown }[] = [];
-  readonly sent: { threadId: string; text: string }[] = [];
+  readonly sent: { threadId: string; text: string; input: unknown[] }[] = [];
+  readonly uploaded: { projectId: string; filename: string; mimeType?: string; bytes: Uint8Array }[] = [];
+  readonly hostFiles = new Map<string, { bytes: Uint8Array; mimeType?: string }>();
   readonly gets: string[] = [];
   readonly watchers = new Set<Parameters<BbPluginApi["sdk"]["subscribe"]>[0]["callback"]>();
   hidden: Pick<Thread, "id" | "visibility">[] = [];
+  workspaceRoot = "/repo";
+  storageRoot = "/bb-storage/thread-1";
+  hostId = "host-local";
   /** Thrown by the next `resolve`, after `onResolve` ran. */
   resolveError: Error | null = null;
   onResolve: () => void = () => {};
   sendError: Error | null = null;
+  uploadError: Error | null = null;
   /** Awaited inside `send` and `resolve`, to hold them open. */
   gate: Promise<void> = Promise.resolve();
 
@@ -68,13 +74,77 @@ export class FakeBb {
         if (projectId === "nope") throw httpError(404);
         return { id: projectId, name: "Foo" };
       },
+      attachments: {
+        upload: async ({
+          projectId,
+          clientFile,
+          filename,
+          mimeType,
+        }: {
+          projectId: string;
+          clientFile: Uint8Array | ArrayBuffer | Blob;
+          filename?: string;
+          mimeType?: string;
+        }) => {
+          if (this.uploadError) throw this.uploadError;
+          const bytes =
+            clientFile instanceof Uint8Array
+              ? clientFile
+              : clientFile instanceof ArrayBuffer
+                ? new Uint8Array(clientFile)
+                : new Uint8Array(await clientFile.arrayBuffer());
+          const name = filename ?? "attachment";
+          this.uploaded.push({ projectId, filename: name, ...(mimeType ? { mimeType } : {}), bytes });
+          return {
+            path: `uploads/${this.uploaded.length}-${name}`,
+            name,
+            ...(mimeType ? { mimeType } : {}),
+            sizeBytes: bytes.byteLength,
+          };
+        },
+      },
+    },
+    environments: {
+      get: async ({ environmentId }: { environmentId: string }) => ({
+        id: environmentId,
+        hostId: this.hostId,
+        path: this.workspaceRoot,
+        additionalPaths: [],
+      }),
+    },
+    files: {
+      read: async ({ path, rootPath }: { hostId?: string; path: string; rootPath?: string }) => {
+        if (rootPath && path !== rootPath && !path.startsWith(`${rootPath}/`)) {
+          throw httpError(403);
+        }
+        const entry = this.hostFiles.get(path);
+        if (!entry) throw httpError(404);
+        return {
+          path,
+          content: Buffer.from(entry.bytes).toString("base64"),
+          contentEncoding: "base64" as const,
+          ...(entry.mimeType ? { mimeType: entry.mimeType } : {}),
+          sizeBytes: entry.bytes.byteLength,
+          sha256: "fake",
+        };
+      },
     },
     threads: {
       list: async () => this.hidden,
+      get: async ({ threadId }: { threadId: string }) => ({
+        id: threadId,
+        projectId: "project-1",
+        environmentId: "env-1",
+        workEnvironmentIds: [],
+      }),
+      storageLocation: async () => ({
+        hostId: this.hostId,
+        storageRootPath: this.storageRoot,
+      }),
       send: async ({ threadId, input }: { threadId: string; input: unknown[] }) => {
         await this.gate;
         if (this.sendError) throw this.sendError;
-        this.sent.push({ threadId, text: (input[0] as { text: string }).text });
+        this.sent.push({ threadId, text: (input[0] as { text: string }).text, input });
       },
       interactions: {
         get: async ({ interactionId }: { interactionId: string }) => {
@@ -200,11 +270,21 @@ export const userQuestion = (...questions: Record<string, unknown>[]): Interacti
 export function reply(
   colibri: FakeColibri,
   text: string,
-  { author = ALICE, to }: { author?: string; to?: string } = {},
+  {
+    author = ALICE,
+    to,
+    attachments = [],
+  }: { author?: string; to?: string; attachments?: IncomingAttachment[] } = {},
 ): IncomingMessage {
   const target = to ?? colibri.sent.findLast((message) => message.channelRef === ESCALATIONS)?.rkey;
   if (!target) throw new Error("there is no escalation to reply to");
-  const message = colibri.say(ESCALATIONS, author, text, { did: colibri.did, rkey: target });
+  const message = colibri.say(
+    ESCALATIONS,
+    author,
+    text,
+    { did: colibri.did, rkey: target },
+    attachments,
+  );
   colibri.emitMessage(message);
   return message;
 }
