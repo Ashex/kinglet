@@ -1,0 +1,91 @@
+{
+  "name": "bb-plugin-colibri",
+  "version": "0.1.0",
+  "description": "Post agent status updates to Colibri project channels and route two-way escalations, from BB or standalone OMP.",
+  "type": "module",
+  "engines": {
+    "node": ">=22",
+    "bb": ">=0.52",
+    "bbPluginSdk": ">=0.6.255"
+  },
+  "bb": {
+    "name": "Colibri Coordinator",
+    "description": "Post agent status updates to Colibri project channels and route two-way escalations.",
+    "branding": {
+      "icon": "MessageSquare"
+    },
+    "server": "./src/bb/server.ts",
+    "skills": [
+      "skills"
+    ]
+  },
+  "omp": {
+    "name": "omp-colibri",
+    "extensions": [
+      "./src/omp/index.ts"
+    ],
+    "settings": {
+      "enabled": {
+        "type": "boolean",
+        "default": true,
+        "description": "Enable Colibri coordination reporting in standalone OMP"
+      },
+      "spaceDid": {
+        "type": "string",
+        "description": "Target Colibri Space DID"
+      },
+      "escalationsChannel": {
+        "type": "string",
+        "default": "escalations",
+        "description": "Escalations channel name or SpaceRef"
+      },
+      "projectChannel": {
+        "type": "string",
+        "description": "Default project channel name or SpaceRef"
+      },
+      "gracePeriodSeconds": {
+        "type": "number",
+        "default": 90,
+        "min": 0,
+        "max": 3600,
+        "description": "Seconds before unanswered approvals escalate"
+      }
+    }
+  },
+  "files": [
+    "src",
+    "dist",
+    "skills",
+    "PLUGIN_OVERVIEW.md",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "build": "bb plugin build"
+  },
+  "dependencies": {
+    "@colibri-social/lib": "0.4.0",
+    "@colibri-social/sdk": "0.2.0",
+    "zod": "^4.0.0"
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.255",
+    "@oh-my-pi/pi-coding-agent": "^19.8.0",
+    "@types/better-sqlite3": "^7.6.12",
+    "@types/node": "^22.0.0",
+    "better-sqlite3": "^12.0.0",
+    "cron-parser": "^5.12.0",
+    "hono": "^4.13.28",
+    "typescript": "^5.8.0",
+    "vitest": "^4.0.0"
+  },
+  "peerDependencies": {
+    "@oh-my-pi/pi-coding-agent": "*"
+  },
+  "peerDependenciesMeta": {
+    "@oh-my-pi/pi-coding-agent": {
+      "optional": true
+    }
+  }
+}
