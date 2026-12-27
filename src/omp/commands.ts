@@ -7,17 +7,17 @@ import { SessionStore } from "./session-store.js";
 
 const MENTION_ROLES = "mention.roles";
 const USAGE = [
-  "/colibri status: show the connection, who may answer, and open escalations",
-  "/colibri join <invite>: join a Space with the bot account",
-  "/colibri channel <name or reference>: choose where this session posts",
-  "/colibri test [message]: post a test message and check who escalations would notify",
-  "/colibri enable | disable: turn reporting on or off for this session",
+  "/kinglet status: show the connection, who may answer, and open escalations",
+  "/kinglet join <invite>: join a Space with the bot account",
+  "/kinglet channel <name or reference>: choose where this session posts",
+  "/kinglet test [message]: post a test message and check who escalations would notify",
+  "/kinglet enable | disable: turn reporting on or off for this session",
 ];
 const SUBCOMMANDS = ["status", "join", "channel", "test", "enable", "disable"];
 
 export function registerCommands(pi: ExtensionAPI, runtime: OmpRuntime, baseDir: string): void {
-  pi.registerCommand("colibri", {
-    description: "Check and set up the Colibri connection",
+  pi.registerCommand("kinglet", {
+    description: "Check and set up Kinglet's Colibri connection",
     getArgumentCompletions: (prefix) =>
       SUBCOMMANDS.filter((name) => name.startsWith(prefix)).map((name) => ({
         value: name,
@@ -57,12 +57,12 @@ async function run(
       await runtime.setReporting(true);
       return [
         isOmpConfigured(runtime.config)
-          ? "Colibri reporting is on for this session."
-          : `Colibri reporting is on, but nothing can be posted yet. ${configurationMessage(runtime.config)}`,
+          ? "Kinglet reporting is on for this session."
+          : `Kinglet reporting is on, but nothing can be posted yet. ${configurationMessage(runtime.config)}`,
       ];
     case "disable":
       await runtime.setReporting(false);
-      return ["Colibri reporting is off for this session."];
+      return ["Kinglet reporting is off for this session."];
     default:
       return USAGE;
   }
@@ -73,10 +73,10 @@ function describeStatus(runtime: OmpRuntime): string[] {
   const state = !isOmpConfigured(config)
     ? configurationMessage(config)
     : !runtime.reporting
-      ? "Colibri: reporting is off in this session"
+      ? "Kinglet: reporting is off in this session"
       : connection
-        ? `Colibri: connected as ${connection.client.did}`
-        : `Colibri: not connected${runtime.lastError ? `: ${runtime.lastError}` : " yet"}`;
+        ? `Kinglet: connected as ${connection.client.did}`
+        : `Kinglet: not connected${runtime.lastError ? `: ${runtime.lastError}` : " yet"}`;
   const open = session?.coordinator.listOpenEscalations() ?? [];
   const latest = session?.coordinator.getLatestAnchorForScope(SCOPE_KEY);
   const mayAnswer = [
@@ -107,7 +107,7 @@ async function join(
   ctx: ExtensionCommandContext,
   invite: string,
 ): Promise<string[]> {
-  if (!invite) throw new Error("Usage: /colibri join <invite>");
+  if (!invite) throw new Error("Usage: /kinglet join <invite>");
   const { config, connection } = runtime;
   if (!config.identifier || !config.password) throw new Error(configurationMessage(config));
 
@@ -153,7 +153,7 @@ async function sendTest(runtime: OmpRuntime, message: string): Promise<string[]>
   const channel = await directory.resolveChannel(escalationsChannel);
   if (!channel) throw new Error(`The escalations channel "${escalationsChannel}" doesn't exist.`);
 
-  const text = message || "Test message from OMP. The Colibri connection works.";
+  const text = message || "Test message from Kinglet in OMP. The Colibri connection works.";
   const rkey = await coordinator.sendDirect(channel.ref, compileRichMessage([text]));
   const { warnings } = await directory.resolveMentionTargets({
     users: defaultEscalationUsers,

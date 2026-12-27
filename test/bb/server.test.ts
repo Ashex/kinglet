@@ -45,15 +45,15 @@ async function setup(
   const bbSide = new FakeBb();
   const fake = colibriPlugin();
   const { bb, harness } = createFakePluginHost({
-    pluginId: "colibri",
+    pluginId: "kinglet",
     settings: { ...CONFIGURED, ...settings },
-    agentSkillIds: ["colibri-status"],
+    agentSkillIds: ["kinglet"],
     sdk: bbSide.sdk as never,
     ...hostOptions,
   });
   await fake.plugin(bb);
   cleanups.push(() => harness.lifecycle.dispose());
-  const service = start ? harness.behavior.runService("colibri-bot") : null;
+  const service = start ? harness.behavior.runService("kinglet-bot") : null;
   await settle();
 
   const texts = (where: string) =>
@@ -118,20 +118,33 @@ describe("setup", () => {
     ["gracePeriodSeconds", 3601, /3600/],
     ["gracePeriodSeconds", 1.5, /int/],
     ["publicAppUrl", "http://127.0.0.1:38886", /other machines/],
-    ["projectChannelMap", "[]", /JSON object/],
-    ["projectChannelMap", '{"Foo":{"chanel":"x"}}', /JSON object/],
-    ["projectChannelMap", "{", /JSON object/],
+    ["projectChannelMap", "[123]", /channel names/],
+    ["projectChannelMap", '[""]', /channel names/],
+    ["projectChannelMap", "[", /channel names/],
+    ["projectChannelMap", '{"Foo":{"chanel":"x"}}', /channel names/],
+    ["projectChannelMap", "{", /channel names/],
+    ["projectChannelMap", "Foo:", /channel names/],
+    ["projectChannelMap", "=bar", /channel names/],
+    ["projectChannelMap", "#", /channel names/],
   ])("refuses %s = %j", async (key, value, message) => {
     const t = await setup({}, { start: false });
     await expect(t.harness.behavior.setSettings({ [key]: value })).rejects.toThrow(message);
   });
 
-  it("accepts lists of DIDs and both kinds of project channels", async () => {
+  it("accepts lists of DIDs and channel lists, pairs, JSON arrays, and JSON maps", async () => {
     const t = await setup({}, { start: false });
     await t.harness.behavior.setSettings({
       allowedResponders: `${ALICE},\n${BOB}`,
       projectChannelMap: '{"Foo":"a","p2":{"channel":"b","escalationUsers":["x"]}}',
     });
+    await t.harness.behavior.setSettings({ projectChannelMap: "{}" });
+    await t.harness.behavior.setSettings({ projectChannelMap: "[]" });
+    await t.harness.behavior.setSettings({ projectChannelMap: '["bb-agent", "#thing"]' });
+    await t.harness.behavior.setSettings({ projectChannelMap: "bb-agent,\n#thing" });
+    await t.harness.behavior.setSettings({
+      projectChannelMap: `Foo: ${PROJECT}\nBar = bb-agent`,
+    });
+    await t.harness.behavior.setSettings({ projectChannelMap: `${PROJECT}, bb-agent` });
   });
 
   it("keeps the password out of the settings that reach the frontend", async () => {
@@ -147,9 +160,32 @@ describe("agent configuration", () => {
     const t = await setup();
     const { tools, skills, instructions } = await t.configure();
     expect(tools.map((tool) => tool.name)).toEqual([...TOOL_NAMES]);
-    expect(skills).toEqual(["colibri-status"]);
+    expect(skills).toEqual(["kinglet"]);
     expect(instructions).toContain('"projectChannel":"proj-foo"');
     expect(t.harness.inspection.registrations.instructionProvider).toBeNull();
+  });
+
+  it("uses a plain list of channels, matches by project name, and exposes multiple channels", async () => {
+    const t = await setup({ projectChannelMap: "bb-agent, #proj-foo" }, { start: false });
+    const matched = await t.configure();
+    expect(matched.instructions).toContain('"projectChannel":"proj-foo"');
+    expect(matched.instructions).toContain('"availableChannels":["bb-agent","proj-foo"]');
+
+    const fallback = await t.configure({ project: { id: "p-other", name: "Other" } });
+    expect(fallback.instructions).toContain('"projectChannel":"bb-agent"');
+  });
+
+  it("supports project=channel and project: at:space/... lines, and lets bind-project beat bare list fallback", async () => {
+    const ref = `at:space/${SPACE}/social.colibri.beta.channel.text/3n5ng7o2bne2s`;
+    const t = await setup({ projectChannelMap: `Foo: ${ref}` }, { start: false });
+    expect((await t.configure()).instructions).toContain(`"projectChannel":"${ref}"`);
+
+    const t2 = await setup({ projectChannelMap: "bb-agent, thing" });
+    t2.colibri.channels.push(channel("thing", "thing"));
+    const bound = await t2.harness.behavior.runCli(["bind-project", "thing", "--project", "project-1"]);
+    expect(bound.exitCode).toBe(0);
+    expect(bound.stdout).not.toContain("Warning:");
+    expect((await t2.configure()).instructions).toContain('"projectChannel":"#thing"');
   });
 
   it("needs no connection, only the settings", async () => {
@@ -173,7 +209,7 @@ describe("agent configuration", () => {
   it("offers nothing in hidden threads, whether new or found at startup", async () => {
     const t = await setup({}, { start: false });
     t.bbSide.hidden = [{ id: "old", visibility: "hidden" }];
-    t.harness.behavior.runService("colibri-bot");
+    t.harness.behavior.runService("kinglet-bot");
     await t.harness.behavior.emitThreadEvent("thread.created", {
       thread: makeThreadResponse({ id: "new", visibility: "hidden" }),
     });
@@ -210,14 +246,14 @@ describe("agent configuration", () => {
   });
 });
 
-describe("colibri_post_status", () => {
+describe("kinglet_post_status", () => {
   it("posts a flat update, and opens a thread only for details", async () => {
     const t = await setup();
-    await t.call("colibri_post_status", { summary: "Built", phase: "Build *1*" });
+    await t.call("kinglet_post_status", { summary: "Built", phase: "Build *1*" });
     expect(t.texts(PROJECT)).toEqual(["Build *1*\n\nBuilt"]);
     expect(t.colibri.threads).toEqual([]);
 
-    await t.call("colibri_post_status", {
+    await t.call("kinglet_post_status", {
       summary: "Tested",
       details: "12 tests",
       threadTitle: "Tests",
@@ -229,10 +265,10 @@ describe("colibri_post_status", () => {
 
   it("follows up in the thread of an update", async () => {
     const t = await setup();
-    const { text } = await t.call("colibri_post_status", { summary: "One" });
+    const { text } = await t.call("kinglet_post_status", { summary: "One" });
     const first = /update (\S+)\./.exec(text)?.[1];
-    await t.call("colibri_post_status", { summary: "Two" });
-    await t.call("colibri_post_status", { summary: "More", details: "d", followUpTo: first });
+    await t.call("kinglet_post_status", { summary: "Two" });
+    await t.call("kinglet_post_status", { summary: "More", details: "d", followUpTo: first });
     expect(t.texts(PROJECT)).toEqual(["One", "Two"]);
     expect(t.colibri.threads[0]?.anchor?.rkey).toBe(first);
     expect(t.texts(t.colibri.threads[0]?.space ?? "")).toEqual(["More\n\nd"]);
@@ -241,7 +277,7 @@ describe("colibri_post_status", () => {
   it("doesn't call an update failed when only its details are missing", async () => {
     const t = await setup();
     t.colibri.failures.createThread = new Error("no threads");
-    const result = await t.call("colibri_post_status", { summary: "Done", details: "d" });
+    const result = await t.call("kinglet_post_status", { summary: "Done", details: "d" });
     expect(result.isError).toBe(false);
     expect(result.text).toContain("details could not be posted: no threads");
   });
@@ -249,26 +285,26 @@ describe("colibri_post_status", () => {
   it("creates the project's channel only when that is turned on", async () => {
     const t = await setup();
     t.colibri.channels = [channel("escalations", "escalations", ["channel.create"])];
-    expect(await t.call("colibri_post_status", { summary: "x" })).toMatchObject({
+    expect(await t.call("kinglet_post_status", { summary: "x" })).toMatchObject({
       isError: true,
       text: expect.stringContaining("creating channels is turned off"),
     });
 
     await t.harness.behavior.setSettings({ autoCreateChannels: true, projectsCategory: "cat1" });
-    expect((await t.call("colibri_post_status", { summary: "x" })).isError).toBe(false);
+    expect((await t.call("kinglet_post_status", { summary: "x" })).isError).toBe(false);
     expect(t.colibri.channels.at(-1)).toMatchObject({ name: "proj-foo", category: "cat1" });
   });
 
   it("tells the agent what is wrong when there is no connection", async () => {
     const t = await setup({}, { start: false });
-    expect(await t.call("colibri_post_status", { summary: "x" })).toMatchObject({
+    expect(await t.call("kinglet_post_status", { summary: "x" })).toMatchObject({
       isError: true,
       text: expect.stringContaining("isn't connected"),
     });
   });
 });
 
-describe("colibri_escalate and colibri_resolve_escalation", () => {
+describe("kinglet_escalate and kinglet_resolve_escalation", () => {
   it("escalates with the project's people and a link, then resolves", async () => {
     const t = await setup({
       projectChannelMap: '{"Foo":{"channel":"proj-foo","escalationUsers":["bob.test"]}}',
@@ -276,7 +312,7 @@ describe("colibri_escalate and colibri_resolve_escalation", () => {
       publicAppUrl: "https://bb.test/base/",
     });
     t.colibri.members = [member(ALICE, "alice.test"), member(BOB, "bob.test")];
-    const { text } = await t.call("colibri_escalate", {
+    const { text } = await t.call("kinglet_escalate", {
       reason: "No access",
       question: "Grant it?",
       severity: "critical",
@@ -288,24 +324,24 @@ describe("colibri_escalate and colibri_resolve_escalation", () => {
     expect(JSON.stringify(message?.facets)).toContain("https://bb.test/base/threads/thread-1");
     expect(JSON.stringify(message?.facets)).not.toContain(ALICE);
 
-    expect(await t.call("colibri_resolve_escalation", { escalationRkey: key }, "other")).toMatchObject(
+    expect(await t.call("kinglet_resolve_escalation", { escalationRkey: key }, "other")).toMatchObject(
       { isError: true },
     );
     expect(
-      (await t.call("colibri_resolve_escalation", { escalationRkey: key, note: "Got it" })).text,
+      (await t.call("kinglet_resolve_escalation", { escalationRkey: key, note: "Got it" })).text,
     ).toBe(`Resolved ${key}.`);
     expect(t.colibri.sent.at(-1)?.text).toBe("Got it");
   });
 
   it("never links to a loopback address", async () => {
     const t = await setup({}, { appUrl: "http://localhost:38886" });
-    await t.call("colibri_escalate", { reason: "Help" });
+    await t.call("kinglet_escalate", { reason: "Help" });
     expect(t.texts(ESCALATIONS)[0]).not.toContain("Open the agent thread");
   });
 
   it("falls back to the address BB is configured with", async () => {
     const t = await setup({}, { appUrl: "https://bb.example" });
-    await t.call("colibri_escalate", { reason: "Help" });
+    await t.call("kinglet_escalate", { reason: "Help" });
     expect(JSON.stringify(t.colibri.sent[0]?.facets)).toContain(
       "https://bb.example/threads/thread-1",
     );
@@ -314,7 +350,7 @@ describe("colibri_escalate and colibri_resolve_escalation", () => {
   it("warns when nobody can answer or be notified", async () => {
     const t = await setup({ allowedResponders: "", defaultEscalationRoles: "Ops" });
     t.colibri.roles = [{ rkey: "ops", name: "Ops", mentionable: false }];
-    const { text } = await t.call("colibri_escalate", { reason: "Help" });
+    const { text } = await t.call("kinglet_escalate", { reason: "Help" });
     expect(text).toContain("not mentionable");
     expect(text).toContain("Nobody is allowed to answer");
   });
@@ -355,7 +391,7 @@ describe("threads that end", () => {
     await idle();
     expect(t.colibri.sent).toEqual([]);
 
-    await t.call("colibri_post_status", { summary: "Started" });
+    await t.call("kinglet_post_status", { summary: "Started" });
     await idle();
     expect(t.texts(PROJECT)).toEqual(["Started"]);
     const [summary, ...rest] = t.texts(t.colibri.threads[0]?.space ?? "");
@@ -370,7 +406,7 @@ describe("threads that end", () => {
 
   it("hides secrets in the title and the summary of a finished thread", async () => {
     const t = await setup();
-    await t.call("colibri_post_status", { summary: "Started" });
+    await t.call("kinglet_post_status", { summary: "Started" });
     await t.harness.behavior.emitThreadEvent("thread.idle", {
       thread: { ...thread, title: "Rotate API_KEY=title-hunter2 now" },
       // The second secret sits where the summary is cut off.
@@ -396,7 +432,7 @@ describe("threads that end", () => {
 
   it("skips hidden threads even if they used Colibri", async () => {
     const t = await setup();
-    await t.call("colibri_post_status", { summary: "Started" });
+    await t.call("kinglet_post_status", { summary: "Started" });
     const hidden = { ...thread, visibility: "hidden" as const };
     await t.harness.behavior.emitThreadEvent("thread.idle", {
       thread: hidden,
@@ -417,7 +453,7 @@ describe("threads that end", () => {
     await cancel(null);
     await cancel("another-plugin");
     expect(t.colibri.sent).toEqual([]);
-    await cancel("colibri");
+    await cancel("kinglet");
     expect(t.texts(PROJECT)).toEqual([expect.stringContaining("removed from the queue")]);
   });
 });
@@ -433,12 +469,12 @@ describe("settings changes", () => {
     expect(t.logins.map((login) => login.password)).toEqual(["hunter2", "changed"]);
     expect(t.logins[1]?.store?.get(SESSION)).toBeUndefined();
     expect(t.closed).toEqual([1]);
-    expect((await t.call("colibri_post_status", { summary: "x" })).isError).toBe(false);
+    expect((await t.call("kinglet_post_status", { summary: "x" })).isError).toBe(false);
   });
 
   it("stops accepting answers from someone as soon as they are removed", async () => {
     const t = await setup();
-    await t.call("colibri_escalate", { reason: "Help" });
+    await t.call("kinglet_escalate", { reason: "Help" });
     t.logins[0]?.store?.set(SESSION, "kept");
     const saved = t.harness.behavior.setSettings({ allowedResponders: BOB });
     // In the same tick, before the service has had a chance to reconnect.
@@ -473,7 +509,7 @@ describe("settings changes", () => {
   it("shows why it can't connect, and tries again at once with new settings", async () => {
     const t = await setup({}, { start: false });
     t.failures.push(new Error("wrong password"));
-    t.harness.behavior.runService("colibri-bot");
+    t.harness.behavior.runService("kinglet-bot");
     await settle();
     expect((await t.cli("status")).stdout).toContain("not connected: wrong password");
 
@@ -486,7 +522,7 @@ describe("settings changes", () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const t = await setup({}, { start: false });
     t.failures.push(new Error("offline"), new Error("offline"));
-    t.harness.behavior.runService("colibri-bot");
+    t.harness.behavior.runService("kinglet-bot");
     await settle();
     await vi.advanceTimersByTimeAsync(5_000);
     await settle();
@@ -498,10 +534,10 @@ describe("settings changes", () => {
   });
 });
 
-describe("bb colibri", () => {
+describe("bb kinglet", () => {
   it("shows the status", async () => {
     const t = await setup();
-    await t.call("colibri_escalate", { reason: "Help" });
+    await t.call("kinglet_escalate", { reason: "Help" });
     const { stdout, exitCode } = await t.cli("status", "--json");
     expect(exitCode).toBe(0);
     expect(JSON.parse(stdout)).toMatchObject({
@@ -519,7 +555,7 @@ describe("bb colibri", () => {
     const t = await setup({ spaceDid: "" });
     const { stdout } = await t.cli("join", "https://colibri.social/invite/abc");
     expect(t.colibri.joined).toEqual(["https://colibri.social/invite/abc"]);
-    expect(stdout).toContain(`bb plugin config colibri set spaceDid ${SPACE}`);
+    expect(stdout).toContain(`bb plugin config kinglet set spaceDid ${SPACE}`);
     expect(t.logins[0]).not.toHaveProperty("spaceDid");
     expect(t.closed).toEqual([1]);
   });
@@ -560,7 +596,7 @@ describe("bb colibri", () => {
       '"projectChannel":"#other","escalationsChannel":"escalations","tagsByDefault":{"users":["alice.test","ghost"],"roles":["Ops"]}',
     );
 
-    await t.call("colibri_post_status", { summary: "Here" });
+    await t.call("kinglet_post_status", { summary: "Here" });
     expect(t.texts(channel("other", "other").space)).toEqual(["Here"]);
   });
 
@@ -571,7 +607,7 @@ describe("bb colibri", () => {
   });
 
   it.each([
-    ["an unknown channel", ["bind-project", "nope"], "bb colibri channels"],
+    ["an unknown channel", ["bind-project", "nope"], "bb kinglet channels"],
     ["an unknown project", ["bind-project", "proj-foo", "--project", "nope"], "no project nope"],
   ])("explains %s", async (_what, argv, message) => {
     const t = await setup();
@@ -606,7 +642,7 @@ describe("bb colibri", () => {
     expect(await t.cli("channels", "--json")).toMatchObject({
       exitCode: 1,
       stdout: expect.stringContaining('"not_connected"'),
-      stderr: expect.stringContaining("bb colibri status"),
+      stderr: expect.stringContaining("bb kinglet status"),
     });
   });
 });
@@ -615,7 +651,7 @@ describe("lifecycle", () => {
   it("keeps bindings, escalations and sessions across a reload", async () => {
     const t = await setup();
     await t.cli("bind-project", "proj-foo", "--roles", "Ops");
-    await t.call("colibri_escalate", { reason: "Help" });
+    await t.call("kinglet_escalate", { reason: "Help" });
     const pending = approval();
     t.bbSide.interactions.set(pending.id, pending);
     await t.harness.behavior.setSettings({ gracePeriodSeconds: 0 });
@@ -632,7 +668,7 @@ describe("lifecycle", () => {
     expect(t.closed).toEqual([1]);
     // Both happen while nothing listens.
     t.bbSide.settle(pending.id);
-    harness.behavior.runService("colibri-bot");
+    harness.behavior.runService("kinglet-bot");
     await settle();
 
     expect(next.logins[0]?.store?.get(SESSION)).toBe("kept");
@@ -665,7 +701,7 @@ describe("lifecycle", () => {
   it("closes a connection that opens after it was given up", async () => {
     const t = await setup({}, { start: false });
     const { harness } = t;
-    const service = harness.behavior.runService("colibri-bot");
+    const service = harness.behavior.runService("kinglet-bot");
     service.controller.abort();
     await service.done;
     await settle();
@@ -696,10 +732,10 @@ describe("replies that arrive around a restart", () => {
   /** Asks for a decision, and returns the message to answer. */
   const ask = {
     "an agent's question": async (t: Awaited<ReturnType<typeof setup>>) => {
-      await t.call("colibri_escalate", { reason: "Which one?" });
+      await t.call("kinglet_escalate", { reason: "Which one?" });
     },
     "an update in the project's channel": async (t: Awaited<ReturnType<typeof setup>>) => {
-      await t.call("colibri_post_status", { summary: "Started" });
+      await t.call("kinglet_post_status", { summary: "Started" });
     },
     "an approval": async (t: Awaited<ReturnType<typeof setup>>) => {
       const pending = approval();
@@ -738,14 +774,14 @@ describe("replies that arrive around a restart", () => {
     const bbSide = new FakeBb();
     for (const [id, pending] of t.bbSide.interactions) bbSide.interactions.set(id, pending);
     const next = createFakePluginHost({
-      pluginId: "colibri",
+      pluginId: "kinglet",
       settings: CONFIGURED,
       sdk: bbSide.sdk as never,
     });
     cleanups.push(() => next.harness.lifecycle.dispose());
     writeFileSync(join(dirname(next.bb.storage.experimental_directory()), "data.db"), onDisk);
     await colibriPlugin(t.colibri).plugin(next.bb);
-    next.harness.behavior.runService("colibri-bot");
+    next.harness.behavior.runService("kinglet-bot");
     await settle();
     expect(received(bbSide)).toBe(1);
   });
@@ -765,7 +801,7 @@ describe("replies that arrive around a restart", () => {
     gate.reject(new Error("the plugin was reloaded"));
     await settle();
     expect(t.bbSide.sent).toEqual([]);
-    harness.behavior.runService("colibri-bot");
+    harness.behavior.runService("kinglet-bot");
     await settle();
     expect(t.bbSide.sent).toHaveLength(1);
   });

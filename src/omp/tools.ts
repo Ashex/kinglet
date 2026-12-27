@@ -54,7 +54,7 @@ export function registerTools(pi: ExtensionAPI, runtime: OmpRuntime): void {
   pi.registerTool({
     ...PRESENTATION,
     name: POST_STATUS,
-    label: "Colibri Status",
+    label: "Kinglet Status",
     description:
       "Post a progress update to the project's Colibri channel, for the people who follow this work.",
     parameters: z.object({
@@ -78,7 +78,7 @@ export function registerTools(pi: ExtensionAPI, runtime: OmpRuntime): void {
   pi.registerTool({
     ...PRESENTATION,
     name: ESCALATE,
-    label: "Colibri Escalate",
+    label: "Kinglet Escalate",
     description:
       "Ask people in Colibri for a decision you can't make. Their reply arrives as a message in this session.",
     parameters: z.object({
@@ -98,10 +98,10 @@ export function registerTools(pi: ExtensionAPI, runtime: OmpRuntime): void {
   pi.registerTool({
     ...PRESENTATION,
     name: RESOLVE,
-    label: "Colibri Resolve",
+    label: "Kinglet Resolve",
     description: "Close one of this session's Colibri escalations once its question is settled.",
     parameters: z.object({
-      escalationRkey: text(64).describe("The key that colibri_escalate returned"),
+      escalationRkey: text(64).describe("The key that kinglet_escalate returned"),
       note: text(4_000).optional().describe("How it was settled, in markdown"),
     }),
     execute: (_id, params, _signal, _onUpdate, ctx) =>
@@ -116,7 +116,7 @@ async function reported(
 ): Promise<AgentToolResult<unknown>> {
   try {
     if (ctx.agent.kind !== "main") {
-      throw new Error("Only the main agent can use Colibri. Report back to it instead.");
+      throw new Error("Only the main agent can use Kinglet. Report back to it instead.");
     }
     const { text, details } = await work();
     return { content: [{ type: "text", text }], details };

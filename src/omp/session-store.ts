@@ -32,7 +32,7 @@ export interface Lock {
  * The lock files this process holds. Global, because OMP can load the extension
  * more than once, and a lock with this process's ID is only live if it is here.
  */
-const HELD = Symbol.for("colibri.omp.held-locks");
+const HELD = Symbol.for("kinglet.omp.held-locks");
 const shared = globalThis as { [HELD]?: Set<string> };
 const heldLocks = (shared[HELD] ??= new Set<string>());
 

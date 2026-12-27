@@ -19,7 +19,7 @@ import {
 import { BbStorage } from "./storage.js";
 import { configureAgent, registerTools } from "./tools.js";
 
-const SERVICE = "colibri-bot";
+const SERVICE = "kinglet-bot";
 const MAX_SUMMARY_BYTES = 800;
 const MAX_ERROR_BYTES = 800;
 const MAX_TITLE_BYTES = 200;

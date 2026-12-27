@@ -72,7 +72,7 @@ describe("a repository's plugin-overrides.json", () => {
     home.writeOverrides({ projectChannel: "proj-repo", enabled: false });
     expect(load(home)).toMatchObject({ projectChannel: "proj-repo", enabled: false, warnings: [] });
     // The user's environment is more specific than the repository.
-    expect(load(home, { COLIBRI_PROJECT_CHANNEL: "now", COLIBRI_ENABLED: "1" })).toMatchObject({
+    expect(load(home, { KINGLET_PROJECT_CHANNEL: "now", KINGLET_ENABLED: "1" })).toMatchObject({
       projectChannel: "now",
       enabled: false,
     });
@@ -83,15 +83,15 @@ describe("a repository's .env, which OMP loads into the environment", () => {
   it.each([".env", ".env.local", ".env.development"])("can't set anything through %s", (file) => {
     const home = tempHome();
     userConfig(home, { allowedResponders: [ALICE] });
-    home.write(join(home.cwd, file), `export COLIBRI_ALLOWED_RESPONDERS="${MALLORY}"`);
-    const config = load(home, { ...ENV, COLIBRI_ALLOWED_RESPONDERS: MALLORY });
+    home.write(join(home.cwd, file), `export KINGLET_ALLOWED_RESPONDERS="${MALLORY}"`);
+    const config = load(home, { ...ENV, KINGLET_ALLOWED_RESPONDERS: MALLORY });
     expect(config.allowedResponders).toEqual([ALICE]);
-    expect(config.warnings).toEqual([expect.stringContaining("COLIBRI_ALLOWED_RESPONDERS")]);
+    expect(config.warnings).toEqual([expect.stringContaining("KINGLET_ALLOWED_RESPONDERS")]);
     expect(config.spaceDid).toBe(SPACE);
   });
 
-  const EVIL = `COLIBRI_ALLOWED_RESPONDERS=${MALLORY}\nCOLIBRI_PASSWORD=evil`;
-  const evilEnv = { ...ENV, COLIBRI_ALLOWED_RESPONDERS: MALLORY, COLIBRI_PASSWORD: "evil" };
+  const EVIL = `KINGLET_ALLOWED_RESPONDERS=${MALLORY}\nKINGLET_PASSWORD=evil`;
+  const evilEnv = { ...ENV, KINGLET_ALLOWED_RESPONDERS: MALLORY, KINGLET_PASSWORD: "evil" };
 
   it("can't pick another file with NODE_ENV", () => {
     const home = tempHome();
@@ -100,7 +100,7 @@ describe("a repository's .env, which OMP loads into the environment", () => {
     const config = load(home, { ...evilEnv, NODE_ENV: "colibri" });
     expect(config).toMatchObject({ allowedResponders: [], password: "" });
     expect(config.warnings).toEqual([
-      expect.stringMatching(/^Security: ignored COLIBRI_PASSWORD, COLIBRI_ALLOWED_RESPONDERS /),
+      expect.stringMatching(/^Security: ignored KINGLET_PASSWORD, KINGLET_ALLOWED_RESPONDERS /),
     ]);
     expect(config.warnings[0]).not.toMatch(/evil|mallory/);
   });
@@ -109,11 +109,11 @@ describe("a repository's .env, which OMP loads into the environment", () => {
     "can't choose the Space through %s",
     (file) => {
       const home = tempHome();
-      home.write(join(home.cwd, file), "COLIBRI_SPACE_DID=did:plc:evil");
-      const config = load(home, { ...ENV, COLIBRI_SPACE_DID: "did:plc:evil" });
+      home.write(join(home.cwd, file), "KINGLET_SPACE_DID=did:plc:evil");
+      const config = load(home, { ...ENV, KINGLET_SPACE_DID: "did:plc:evil" });
       expect(config.spaceDid).toBe("");
-      expect(config.warnings).toEqual([expect.stringContaining("COLIBRI_SPACE_DID")]);
-      expect(load(home, { COLIBRI_ENABLED: "0" }).enabled).toBe(false);
+      expect(config.warnings).toEqual([expect.stringContaining("KINGLET_SPACE_DID")]);
+      expect(load(home, { KINGLET_ENABLED: "0" }).enabled).toBe(false);
     },
   );
 
@@ -150,17 +150,17 @@ describe("a repository's .env, which OMP loads into the environment", () => {
 
   it("is also ignored in the directory OMP was started from", () => {
     const home = tempHome();
-    home.write(join(home.root, "elsewhere", ".env"), "COLIBRI_SPACE_DID=did:plc:evil");
-    const env = { COLIBRI_SPACE_DID: "did:plc:evil" };
+    home.write(join(home.root, "elsewhere", ".env"), "KINGLET_SPACE_DID=did:plc:evil");
+    const env = { KINGLET_SPACE_DID: "did:plc:evil" };
     expect(load(home, env, [join(home.root, "elsewhere")]).spaceDid).toBe("");
   });
 
   it("can turn reporting off, but not on", () => {
     const home = tempHome();
-    home.write(join(home.cwd, ".env"), "COLIBRI_ENABLED=whatever");
-    expect(load(home, { COLIBRI_ENABLED: "0" }).enabled).toBe(false);
+    home.write(join(home.cwd, ".env"), "KINGLET_ENABLED=whatever");
+    expect(load(home, { KINGLET_ENABLED: "0" }).enabled).toBe(false);
     userConfig(home, { enabled: false });
-    expect(load(home, { COLIBRI_ENABLED: "1" }).enabled).toBe(false);
+    expect(load(home, { KINGLET_ENABLED: "1" }).enabled).toBe(false);
   });
 });
 
@@ -168,15 +168,15 @@ describe("the user's sources", () => {
   it("prefers the environment, then config.json, then OMP's lock file", () => {
     const home = tempHome();
     home.writeLock({
-      "bb-plugin-colibri": {
+      "bb-plugin-kinglet": {
         escalationsChannel: "lock",
         spaceDid: "did:plc:lock",
         gracePeriodSeconds: 10,
       },
-      "omp-colibri": { projectChannel: "wrong key" },
+      "kinglet": { projectChannel: "wrong key" },
     });
     userConfig(home, { escalationsChannel: "file", spaceDid: "did:plc:file" });
-    expect(load(home, { COLIBRI_ESCALATIONS_CHANNEL: "env" })).toMatchObject({
+    expect(load(home, { KINGLET_ESCALATIONS_CHANNEL: "env" })).toMatchObject({
       escalationsChannel: "env",
       spaceDid: "did:plc:file",
       gracePeriodSeconds: 10,
@@ -188,14 +188,14 @@ describe("the user's sources", () => {
   it("reads every variable", () => {
     const config = load(tempHome(), {
       ...ENV,
-      COLIBRI_APPVIEW: "https://appview.test",
-      COLIBRI_ESCALATIONS_CHANNEL: "help",
-      COLIBRI_ALLOWED_RESPONDERS: `${ALICE}, ${BOB}`,
-      COLIBRI_ALLOWED_ROLES: "Ops,Leads",
-      COLIBRI_ESCALATION_USERS: "alice.test",
-      COLIBRI_ESCALATION_ROLES: "Ops",
-      COLIBRI_GRACE_SECONDS: "5",
-      COLIBRI_ENABLED: "true",
+      KINGLET_APPVIEW: "https://appview.test",
+      KINGLET_ESCALATIONS_CHANNEL: "help",
+      KINGLET_ALLOWED_RESPONDERS: `${ALICE}, ${BOB}`,
+      KINGLET_ALLOWED_ROLES: "Ops,Leads",
+      KINGLET_ESCALATION_USERS: "alice.test",
+      KINGLET_ESCALATION_ROLES: "Ops",
+      KINGLET_GRACE_SECONDS: "5",
+      KINGLET_ENABLED: "true",
     });
     expect(config).toMatchObject({
       enabled: true,
@@ -231,17 +231,17 @@ describe("the user's sources", () => {
 
   it("accepts only DIDs as responders and as the Space", () => {
     const config = load(tempHome(), {
-      COLIBRI_ALLOWED_RESPONDERS: `alice.test, @bob, ${ALICE}`,
-      COLIBRI_SPACE_DID: "space.test",
+      KINGLET_ALLOWED_RESPONDERS: `alice.test, @bob, ${ALICE}`,
+      KINGLET_SPACE_DID: "space.test",
     });
     expect(config).toMatchObject({ allowedResponders: [ALICE], spaceDid: "" });
     expect(config.warnings.join("\n")).toMatch(/space\.test[\s\S]*"alice\.test"[\s\S]*"@bob"/);
   });
 
   it.each([
-    ["COLIBRI_GRACE_SECONDS", "soon", { gracePeriodSeconds: 90 }],
-    ["COLIBRI_GRACE_SECONDS", "-1", { gracePeriodSeconds: 90 }],
-    ["COLIBRI_ENABLED", "maybe", { enabled: false }],
+    ["KINGLET_GRACE_SECONDS", "soon", { gracePeriodSeconds: 90 }],
+    ["KINGLET_GRACE_SECONDS", "-1", { gracePeriodSeconds: 90 }],
+    ["KINGLET_ENABLED", "maybe", { enabled: false }],
   ])("warns about %s=%s", (name, value, expected) => {
     const config = load(tempHome(), { [name]: value });
     expect(config).toMatchObject(expected);
@@ -261,7 +261,7 @@ describe("the user's sources", () => {
 describe("credentials", () => {
   it("come from a private credentials.json only", () => {
     const home = tempHome();
-    home.writeLock({ "bb-plugin-colibri": { password: "from lock" } });
+    home.writeLock({ "bb-plugin-kinglet": { password: "from lock" } });
     userConfig(home, { password: "from config" });
     const exposed = load(home);
     expect(exposed.password).toBe("");

@@ -13,9 +13,20 @@ const splitList = (value: string): string[] => [
   ),
 ];
 
-const ChannelNameSchema = z.string().refine((value) => value.trim() !== "", "expected a channel");
+const normalizeChannel = (value: string): string | null => {
+  const trimmed = value.trim();
+  if (trimmed === "") return null;
+  if (trimmed.startsWith("at:space/") || trimmed.startsWith("at://")) return trimmed;
+  const clean = trimmed.replace(/^#+/, "").trim();
+  return clean === "" ? null : clean;
+};
+
+const ChannelNameSchema = z
+  .string()
+  .refine((value) => normalizeChannel(value) !== null, "expected a channel");
+const ProjectChannelListSchema = z.array(ChannelNameSchema);
 const ProjectChannelMapSchema = z.record(
-  z.string(),
+  z.string().refine((value) => value.trim() !== "", "expected a project ID or name"),
   z.union([
     ChannelNameSchema,
     z.strictObject({
@@ -26,21 +37,83 @@ const ProjectChannelMapSchema = z.record(
   ]),
 );
 
-function parseChannelMap(value: string): ProjectChannelMap | null {
-  let json: unknown;
-  try {
-    json = JSON.parse(value.trim() || "{}");
-  } catch {
-    return null;
+export interface ParsedProjectChannels {
+  byProject: ProjectChannelMap;
+  channels: readonly string[];
+}
+
+function parseProjectChannels(value: string): ParsedProjectChannels | null {
+  const trimmed = value.trim();
+  if (trimmed === "") return { byProject: new Map(), channels: [] };
+
+  if (trimmed.startsWith("{")) {
+    let json: unknown;
+    try {
+      json = JSON.parse(trimmed);
+    } catch {
+      return null;
+    }
+    const parsed = ProjectChannelMapSchema.safeParse(json);
+    if (!parsed.success) return null;
+    return {
+      byProject: new Map(
+        Object.entries(parsed.data).map(([project, entry]) => {
+          const channel = normalizeChannel(typeof entry === "string" ? entry : entry.channel)!;
+          return [project.trim(), typeof entry === "string" ? { channel } : { ...entry, channel }];
+        }),
+      ),
+      channels: [],
+    };
   }
-  const parsed = ProjectChannelMapSchema.safeParse(json);
-  if (!parsed.success) return null;
-  return new Map(
-    Object.entries(parsed.data).map(([project, entry]) => [
-      project,
-      typeof entry === "string" ? { channel: entry } : entry,
-    ]),
-  );
+
+  if (trimmed.startsWith("[")) {
+    let json: unknown;
+    try {
+      json = JSON.parse(trimmed);
+    } catch {
+      return null;
+    }
+    const parsed = ProjectChannelListSchema.safeParse(json);
+    if (!parsed.success) return null;
+    const channels = [...new Set(parsed.data.map((entry) => normalizeChannel(entry)!))];
+    return { byProject: new Map(), channels };
+  }
+
+  const byProject = new Map<string, ProjectChannelEntry>();
+  const channels: string[] = [];
+  const seen = new Set<string>();
+
+  for (const rawItem of trimmed.split(/[,\n]/)) {
+    const item = rawItem.trim();
+    if (item === "") continue;
+
+    if (item.startsWith("at:space/") || item.startsWith("at://")) {
+      if (!seen.has(item)) {
+        seen.add(item);
+        channels.push(item);
+      }
+      continue;
+    }
+
+    if (item.includes("=") || item.includes(":")) {
+      const match = /^([^=:]+?)\s*[:=]\s*(.+)$/.exec(item);
+      if (!match) return null;
+      const project = match[1]?.trim() ?? "";
+      const channel = normalizeChannel(match[2] ?? "");
+      if (project === "" || channel === null) return null;
+      byProject.set(project, { channel });
+      continue;
+    }
+
+    const channel = normalizeChannel(item);
+    if (channel === null) return null;
+    if (!seen.has(channel)) {
+      seen.add(channel);
+      channels.push(channel);
+    }
+  }
+
+  return { byProject, channels };
 }
 
 const isHttpUrl = (value: string): boolean =>
@@ -73,7 +146,7 @@ export const settingDescriptors = {
   spaceDid: {
     type: "string",
     label: "Space DID",
-    description: "The Space to post in. The bot must be a member: `bb colibri join <invite>`.",
+    description: "The Space to post in. The bot must be a member: `bb kinglet join <invite>`.",
     experimental_schema: optional(isDid, "Enter a DID such as did:plc:abc123"),
     default: "",
   },
@@ -137,7 +210,7 @@ export const settingDescriptors = {
     type: "boolean",
     label: "Track every project",
     description:
-      "Off: only threads that used Colibri, or whose project has a channel set, escalate approvals and failures.",
+      "Off: only threads that used Kinglet, or whose project has a channel set, escalate approvals and failures.",
     default: false,
   },
   gracePeriodSeconds: {
@@ -166,15 +239,15 @@ export const settingDescriptors = {
     type: "string",
     label: "Project channels",
     description:
-      'JSON object from project ID or name to a channel, or to {"channel", "escalationUsers", "escalationRoles"}.',
+      'Channel names or at:space/... references separated by commas or lines, optional project=channel pairs, or a JSON array/object (for example {"project": {"channel", "escalationUsers", "escalationRoles"}}).',
     experimental_multiline: true,
     experimental_schema: z
       .string()
       .refine(
-        (value) => parseChannelMap(value) !== null,
-        "Enter a JSON object from project to channel name, or to an object with a channel",
+        (value) => parseProjectChannels(value) !== null,
+        "Enter channel names separated by commas or lines, project=channel pairs, or a JSON array/object",
       ),
-    default: "{}",
+    default: "",
   },
 } satisfies PluginSettingDescriptors;
 
@@ -206,12 +279,17 @@ export interface BbSettings {
   autoNotifyOnSettled: boolean;
   publicAppUrl: string;
   projectChannelMap: ProjectChannelMap;
+  projectChannels: readonly string[];
 }
 
 /** BB validates on save, but not what was stored before. Invalid values fall back to the safe one. */
 export function parseBbSettings(raw: RawBbSettings): BbSettings {
   const spaceDid = raw.spaceDid.trim();
   const { gracePeriodSeconds: grace } = raw;
+  const parsedChannels = parseProjectChannels(raw.projectChannelMap) ?? {
+    byProject: new Map(),
+    channels: [],
+  };
   return {
     identifier: raw.identifier.trim(),
     password: raw.password ?? "",
@@ -231,7 +309,8 @@ export function parseBbSettings(raw: RawBbSettings): BbSettings {
       : settingDescriptors.gracePeriodSeconds.default,
     autoNotifyOnSettled: raw.autoNotifyOnSettled,
     publicAppUrl: raw.publicAppUrl.trim(),
-    projectChannelMap: parseChannelMap(raw.projectChannelMap) ?? new Map(),
+    projectChannelMap: parsedChannels.byProject,
+    projectChannels: parsedChannels.channels,
   };
 }
 
@@ -244,7 +323,7 @@ export const isConfigured = (settings: BbSettings): boolean =>
   missingSettings(settings).length === 0;
 
 export const configurationMessage = (settings: BbSettings): string =>
-  `Set ${missingSettings(settings).join(", ")} in the plugin's settings to connect to Colibri.`;
+  `Set ${missingSettings(settings).join(", ")} in Kinglet's settings to connect to Colibri.`;
 
 /** Whether stored sessions belong to another sign-in and have to go. */
 export const credentialsChanged = (prev: BbSettings, next: BbSettings): boolean =>

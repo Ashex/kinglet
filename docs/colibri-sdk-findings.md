@@ -414,6 +414,8 @@ All but `channel.create` can be changed per channel, through overrides. `viewer.
 
 ## See also
 
-- [Colibri Coordinator README](../README.md): setup, settings and the modules named here
+- [Kinglet README](../README.md): overview and quick install
+- [Setup guide](../SETUP.md): BB and standalone OMP settings and security rules
+- [Development guide](../DEVELOPMENT.md): architecture, module boundaries, and testing
 - [Building a Bot](https://colibri.social/docs/developers/bots/building-a-bot) and [SDK Layers](https://colibri.social/docs/developers/bots/sdk-layers): Colibri's guides to the SDK
 - [Facets](https://colibri.social/docs/developers/specification/facets): how clients render rich text

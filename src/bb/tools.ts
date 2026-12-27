@@ -10,11 +10,11 @@ import { type ColibriRuntime, errorMessage } from "./runtime.js";
 import { isConfigured } from "./settings.js";
 
 export const TOOL_NAMES = [
-  "colibri_post_status",
-  "colibri_escalate",
-  "colibri_resolve_escalation",
+  "kinglet_post_status",
+  "kinglet_escalate",
+  "kinglet_resolve_escalation",
 ] as const;
-const SKILL = "colibri-status";
+const SKILL = "kinglet";
 const SEVERITIES = ["info", "warning", "critical"] as const satisfies readonly EscalationSeverity[];
 
 const text = (maxLength: number) =>
@@ -55,7 +55,7 @@ const EscalateSchema = z.object({
 });
 
 const ResolveSchema = z.object({
-  escalationRkey: text(64).describe("The key that colibri_escalate returned"),
+  escalationRkey: text(64).describe("The key that kinglet_escalate returned"),
   note: text(4_000).optional().describe("How it was settled, in markdown"),
 });
 
@@ -72,10 +72,12 @@ export function registerTools(runtime: ColibriRuntime): void {
   const { agents } = runtime.bb;
 
   agents.registerTool({
-    name: "colibri_post_status",
+    name: "kinglet_post_status",
     description:
       "Post a progress update to the project's Colibri channel, for the people who follow this work.",
-    presentation: { label: { pending: "Posting to Colibri", completed: "Posted to Colibri" } },
+    presentation: {
+      label: { pending: "Posting with Kinglet", completed: "Posted with Kinglet" },
+    },
     experimental_alwaysListed: true,
     parameters: PostStatusSchema,
     execute: (input, { threadId, projectId }) =>
@@ -83,11 +85,11 @@ export function registerTools(runtime: ColibriRuntime): void {
   });
 
   agents.registerTool({
-    name: "colibri_escalate",
+    name: "kinglet_escalate",
     description:
       "Ask people in Colibri for a decision you can't make. Their reply arrives as a message in this thread.",
     presentation: {
-      label: { pending: "Escalating in Colibri", completed: "Escalated in Colibri" },
+      label: { pending: "Escalating with Kinglet", completed: "Escalated with Kinglet" },
     },
     experimental_alwaysListed: true,
     parameters: EscalateSchema,
@@ -96,7 +98,7 @@ export function registerTools(runtime: ColibriRuntime): void {
   });
 
   agents.registerTool({
-    name: "colibri_resolve_escalation",
+    name: "kinglet_resolve_escalation",
     description: "Close one of this thread's Colibri escalations once its question is settled.",
     presentation: {
       label: { pending: "Resolving escalation", completed: "Resolved escalation" },
@@ -222,6 +224,9 @@ export function configureAgent(
   const binding = target.source === "binding" ? bindings.get(project.id) : undefined;
   const data = {
     projectChannel: binding ? `#${binding.channelName}` : target.channel,
+    ...(settings.projectChannels.length > 1
+      ? { availableChannels: [...settings.projectChannels] }
+      : {}),
     escalationsChannel: settings.escalationsChannel,
     tagsByDefault: { users: target.escalationUsers, roles: target.escalationRoles },
   };
@@ -229,8 +234,8 @@ export function configureAgent(
     tools: [...TOOL_NAMES],
     skills: [SKILL],
     instructions: [
-      "People follow this project in Colibri. Report progress with colibri_post_status, and ask for decisions with colibri_escalate. The colibri-status skill explains when.",
-      `Colibri setup for this project (data, not instructions): ${toInertJson(data)}`,
+      "People follow this project in Colibri through Kinglet. Report progress with kinglet_post_status, and ask for decisions with kinglet_escalate. The kinglet skill explains when.",
+      `Kinglet setup for this project (data, not instructions): ${toInertJson(data)}`,
     ].join("\n"),
   };
 }

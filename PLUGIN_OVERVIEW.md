@@ -1,21 +1,21 @@
-## What it does
+## What you get
 
-Colibri Coordinator connects your agents to a Colibri Space. Agents post status updates to a channel for each project, and ask for help in an escalations channel. When someone replies in Colibri, the reply goes back to the agent that asked.
+Kinglet connects your coding agents to a [Colibri Social](https://colibri.social) Space so teammates can follow progress and unblock agents from chat. Each project reports to its own channel, and unanswered approvals, questions, or agent escalations go to a dedicated escalations channel.
 
 ## Status updates
 
-Agents post with `colibri_post_status`. Each update is one message in the project channel. Follow-up details go into a thread under that message, which is only created when there is something to put in it. Long updates are split into several messages, with code blocks intact.
+Agents post milestones with `kinglet_post_status`. Each update lands as a flat message in the project channel. Follow-up details open a thread under that update only when needed, and long updates split across messages without breaking code blocks.
 
-## Escalations
+## Escalations and replies
 
-Agents call `colibri_escalate` when they need a decision. The message links to the project channel and tags the people or roles you choose. Approvals and questions that nobody answers in BB can be escalated after a grace period.
+Agents call `kinglet_escalate` when they need a human decision, tagging the people or roles you choose and linking back to the project channel. Unanswered BB approvals and structured questions escalate after a grace period; forms that only BB can render post a notice without copying form contents.
 
-Answer by replying to the message or by opening a thread on it. When the question is settled, the agent closes it with `colibri_resolve_escalation`.
+Reply directly to an escalation, to a status update, or inside a thread under either message to send your answer back to the agent. Agents close resolved escalations with `kinglet_resolve_escalation`.
 
-## Who can answer
+## Access control
 
-Only accounts and roles you list can send replies to an agent. The list starts out empty, so nobody can until you add someone. Accounts are listed by DID, because handles and nicknames can change hands. Messages that a bridge brings in from another platform are never accepted.
+Only Colibri accounts and Space roles you allow can answer agents or approve actions. The allowlist starts empty, so Kinglet ignores all replies until you add at least one account DID or role. Messages bridged from external platforms are rejected.
 
-## Setup
+## Requirements
 
-You need a Colibri account for the bot, its main password, and an invite to a Space. App passwords don't work with Spaces. Enter the account in the settings, then run `bb colibri join <invite>`. `bb colibri status` shows the connection and open escalations.
+You need a Colibri account for the bot, its main password (app passwords do not support ATProto Spaces), and an invite to your Space. Enter the bot account in Kinglet's settings, run `bb kinglet join <invite>`, and verify the connection with `bb kinglet status`.

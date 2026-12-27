@@ -32,14 +32,14 @@ export function createCli(runtime: ColibriRuntime, deps: RuntimeDeps): PluginCli
     } catch (error) {
       throw new PluginCliError(errorMessage(error), {
         code: "not_connected",
-        hint: "Run `bb colibri status` to see what is missing.",
+        hint: "Run `bb kinglet status` to see what is missing.",
       });
     }
   };
 
   return defineCli({
-    name: "colibri",
-    summary: "Check and set up the Colibri connection",
+    name: "kinglet",
+    summary: "Check and set up Kinglet's Colibri connection",
     commands: {
       status: cliCommand({
         summary: "Show the connection, who may answer, and open escalations",
@@ -167,7 +167,7 @@ function describeStatus(status: Status): string[] {
       ? `not connected${status.lastError ? `: ${status.lastError}` : ""}`
       : `not set up, missing ${status.missingSettings.join(", ")}`;
   return [
-    `Colibri: ${connection}`,
+    `Kinglet: ${connection}`,
     `Space: ${status.spaceDid ?? "none"}`,
     `Escalations: #${status.escalationsChannel.replace(/^#/, "")}`,
     `May answer: ${responders.join(", ") || "nobody, so replies are ignored"}`,
@@ -287,7 +287,8 @@ async function sendTest(
     connection.directory,
     options.channel ?? settings.escalationsChannel,
   );
-  const text = options.message?.trim() || "Test message from BB. The Colibri connection works.";
+  const text =
+    options.message?.trim() || "Test message from Kinglet in BB. The Colibri connection works.";
   const rkey = await connection.coordinator.sendDirect(channel.ref, compileRichMessage([text]));
 
   const entries = [...settings.projectChannelMap.values(), ...bindings.values()];
@@ -308,7 +309,7 @@ async function resolveChannel(directory: Connection["directory"], nameOrRef: str
   if (channel) return channel;
   throw new PluginCliError(`channel "${nameOrRef}" doesn't exist or isn't visible to the bot`, {
     code: "channel_not_found",
-    hint: "`bb colibri channels` lists the channels.",
+    hint: "`bb kinglet channels` lists the channels.",
   });
 }
 

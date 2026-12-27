@@ -23,7 +23,7 @@ import type { Connection, OmpRuntime } from "./runtime.js";
 
 export const RESOLVED_IN_OMP = "Resolved in OMP.";
 export const UI_ONLY_HINT = "This approval must be answered directly in your OMP terminal.";
-const OWN_TOOL_PREFIX = "colibri_";
+const OWN_TOOL_PREFIX = "kinglet_";
 const PROMPT_KINDS: ReadonlySet<EscalationKind> = new Set([
   "omp_approval",
   "omp_plan_review",

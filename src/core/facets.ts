@@ -80,9 +80,9 @@ export function slugifyProjectChannel(name: string, prefix = "proj-"): string {
 /**
  * Compiles markdown and tokens into message text and facets.
  *
- * `parseMarkdown` would read the underscores of `@alice_dev` as emphasis, so
- * each token goes through it as an alphanumeric placeholder and gets its label
- * afterwards.
+ * `parseMarkdown` would read the underscores of `@_alice_` or `@__init__` as
+ * emphasis, so each token goes through it as an alphanumeric placeholder and
+ * gets its label afterwards.
  */
 export function compileRichMessage(parts: readonly RichPart[]): RichMessage {
   const placeholder = placeholderFor(parts.filter((part) => typeof part === "string").join("\n"));

@@ -29,9 +29,9 @@ export const settle = async () => {
 
 /** A home with OMP's layout, and a repository. */
 export function tempHome() {
-  const root = mkdtempSync(join(tmpdir(), "colibri-omp-"));
+  const root = mkdtempSync(join(tmpdir(), "kinglet-omp-"));
   onCleanup(() => rmSync(root, { recursive: true, force: true }));
-  const baseDir = join(root, ".omp", "agent", "colibri");
+  const baseDir = join(root, ".omp", "agent", "kinglet");
   const cwd = join(root, "work", "my-app");
   mkdirSync(cwd, { recursive: true });
   const write = (file: string, content: unknown, mode = 0o600): string => {
@@ -48,17 +48,17 @@ export function tempHome() {
       write(join(root, ".omp", "plugins", "omp-plugins.lock.json"), { plugins: {}, settings }),
     writeOverrides: (settings: Record<string, unknown>) =>
       write(join(cwd, ".omp", "plugin-overrides.json"), {
-        settings: { "bb-plugin-colibri": settings },
+        settings: { "bb-plugin-kinglet": settings },
       }),
   };
 }
 
 export const ENV = {
-  COLIBRI_IDENTIFIER: "bot.test",
-  COLIBRI_PASSWORD: "hunter2",
-  COLIBRI_SPACE_DID: SPACE,
-  COLIBRI_ALLOWED_RESPONDERS: ALICE,
-  COLIBRI_PROJECT_CHANNEL: "proj-foo",
+  KINGLET_IDENTIFIER: "bot.test",
+  KINGLET_PASSWORD: "hunter2",
+  KINGLET_SPACE_DID: SPACE,
+  KINGLET_ALLOWED_RESPONDERS: ALICE,
+  KINGLET_PROJECT_CHANNEL: "proj-foo",
 };
 
 /** A process ID that no process has. */
@@ -159,7 +159,7 @@ export class FakeOmp {
   }
 
   async command(args: string): Promise<string> {
-    await this.commands.get("colibri")?.handler(args, this.ctx as ExtensionCommandContext);
+    await this.commands.get("kinglet")?.handler(args, this.ctx as ExtensionCommandContext);
     return this.notices.at(-1)?.message ?? "";
   }
 

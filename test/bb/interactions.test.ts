@@ -36,12 +36,12 @@ async function setup(settings: Record<string, string | number | boolean> = {}) {
   const bbSide = new FakeBb();
   const { colibri, plugin } = colibriPlugin();
   const { bb, harness } = createFakePluginHost({
-    pluginId: "colibri",
+    pluginId: "kinglet",
     settings: { ...CONFIGURED, ...settings },
     sdk: bbSide.sdk as never,
   });
   await plugin(bb);
-  harness.behavior.runService("colibri-bot");
+  harness.behavior.runService("kinglet-bot");
   cleanups.push(() => harness.lifecycle.dispose());
   await settle();
 
@@ -151,6 +151,9 @@ describe("grace period", () => {
     ["nothing links it to Colibri", {}, 0],
     ["its project is mapped by name", { projectChannelMap: '{"Foo":"proj-foo"}' }, 1],
     ["its project is mapped by ID", { projectChannelMap: '{"project-1":"proj-foo"}' }, 1],
+    ["a plain list of channels matches the project name", { projectChannelMap: "proj-foo, other" }, 1],
+    ["a plain list of channels does not match the project", { projectChannelMap: "bb-agent, other" }, 0],
+    ["a project=channel line matches", { projectChannelMap: "Foo = proj-foo" }, 1],
   ])("tracks a thread's first prompt depending on its project: %s", async (_why, extra, count) => {
     const t = await setup({ trackAllProjects: false, ...extra });
     await t.pend(approval());
@@ -589,7 +592,7 @@ describe("messages for the agent", () => {
   it("delivers an answer to an agent's escalation", async () => {
     const t = await setup();
     await t.harness.behavior.callAgentTool(
-      "colibri_escalate",
+      "kinglet_escalate",
       { reason: "Which one?" },
       { threadId: "thread-7" },
     );
@@ -613,7 +616,7 @@ describe("messages for the agent", () => {
   it("delivers replies to a status update, and messages in its thread", async () => {
     const t = await setup();
     await t.harness.behavior.callAgentTool(
-      "colibri_post_status",
+      "kinglet_post_status",
       { summary: "Tests pass", details: "All 12" },
       { threadId: "thread-7" },
     );
@@ -636,7 +639,7 @@ describe("messages for the agent", () => {
 
   it("tries a reply again without waiting for a new connection, a bit later each time", async () => {
     const t = await setup();
-    await t.harness.behavior.callAgentTool("colibri_escalate", { reason: "Which one?" });
+    await t.harness.behavior.callAgentTool("kinglet_escalate", { reason: "Which one?" });
     t.bbSide.sendError = httpError(503);
     const { rkey } = await t.answer("The second");
     const attempts = () => t.harness.inspection.sdk.callsTo("threads.send").length;
@@ -660,7 +663,7 @@ describe("messages for the agent", () => {
 
   it("stops trying once it is disposed", async () => {
     const t = await setup();
-    await t.harness.behavior.callAgentTool("colibri_escalate", { reason: "Which one?" });
+    await t.harness.behavior.callAgentTool("kinglet_escalate", { reason: "Which one?" });
     t.bbSide.sendError = httpError(503);
     await t.answer("The second");
     expect(vi.getTimerCount()).toBe(1);
@@ -671,7 +674,7 @@ describe("messages for the agent", () => {
 
   it("says so when the agent's thread is gone", async () => {
     const t = await setup();
-    await t.harness.behavior.callAgentTool("colibri_escalate", { reason: "Help" });
+    await t.harness.behavior.callAgentTool("kinglet_escalate", { reason: "Help" });
     t.bbSide.sendError = httpError(404);
     await t.answer("Hello?");
     expect(t.colibri.sent.at(-1)?.text).toBe("This agent's thread no longer exists in BB.");

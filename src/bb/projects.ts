@@ -13,24 +13,54 @@ export interface ProjectTarget {
   channel: string;
   escalationUsers: string[];
   escalationRoles: string[];
-  source: "setting" | "binding" | "default";
+  source: "setting" | "binding" | "list" | "default";
 }
 
 export type ProjectBindings = ReadonlyMap<string, ProjectBinding>;
 
-const settingFor = ({ id, name }: ProjectRef, { projectChannelMap }: BbSettings) =>
-  projectChannelMap.get(id) ?? (name === null ? undefined : projectChannelMap.get(name));
+function settingFor({ id, name }: ProjectRef, { projectChannelMap }: BbSettings) {
+  const byId = projectChannelMap.get(id);
+  if (byId) return byId;
+  if (name === null) return undefined;
+  const exact = projectChannelMap.get(name);
+  if (exact) return exact;
+  const lower = name.toLowerCase();
+  for (const [key, entry] of projectChannelMap) {
+    if (key.toLowerCase() === lower) return entry;
+  }
+  return undefined;
+}
 
-/** Whether someone chose a channel for the project. */
+function matchListChannel(name: string | null, channels: readonly string[]): string | undefined {
+  if (name === null || channels.length === 0) return undefined;
+  const candidates = new Set([
+    name.trim().toLowerCase(),
+    slugifyProjectChannel(name, "").toLowerCase(),
+    slugifyProjectChannel(name).toLowerCase(),
+  ]);
+  for (const channel of channels) {
+    if (channel.startsWith("at:")) continue;
+    const clean = channel.replace(/^#/, "").toLowerCase();
+    if (candidates.has(clean)) return channel;
+    if (clean.startsWith("proj-") && candidates.has(clean.slice("proj-".length))) return channel;
+  }
+  return undefined;
+}
+
+/** Whether someone explicitly chose or matched a channel for this project. */
 export const isBound = (
   project: ProjectRef,
   settings: BbSettings,
   bindings: ProjectBindings,
-): boolean => settingFor(project, settings) !== undefined || bindings.has(project.id);
+): boolean =>
+  settingFor(project, settings) !== undefined ||
+  bindings.has(project.id) ||
+  matchListChannel(project.name, settings.projectChannels) !== undefined;
 
 /**
- * Where a project posts and whom it tags. The `projectChannelMap` setting wins
- * over `bb colibri bind-project`, which wins over `#proj-<name>`.
+ * Where a project posts and whom it tags. Explicit `projectChannelMap` entries win
+ * over `bb kinglet bind-project`, which wins over matching (or fallback) bare channels
+ * in `projectChannels`, which wins over `#proj-<name>`.
  */
 export function resolveProjectTarget(
   project: ProjectRef,
@@ -52,6 +82,10 @@ export function resolveProjectTarget(
 
   if (setting) return { channel: setting.channel.trim(), ...people, source: "setting" };
   if (binding) return { channel: binding.channelRef, ...people, source: "binding" };
+
+  const listed = matchListChannel(project.name, settings.projectChannels) ?? settings.projectChannels[0];
+  if (listed) return { channel: listed, ...people, source: "list" };
+
   if (project.name === null) {
     throw new Error(`couldn't look up project ${project.id}, so its channel is unknown`);
   }

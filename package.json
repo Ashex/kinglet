@@ -1,7 +1,20 @@
 {
-  "name": "bb-plugin-colibri",
-  "version": "0.1.0",
-  "description": "Post agent status updates to Colibri project channels and route two-way escalations, from BB or standalone OMP.",
+  "name": "bb-plugin-kinglet",
+  "version": "0.2.0",
+  "description": "Post agent status updates to Colibri project channels and answer escalations directly from chat, from BB or standalone OMP.",
+  "license": "MPL-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Ashex/kinglet.git"
+  },
+  "keywords": [
+    "bb-plugin",
+    "colibri",
+    "atproto",
+    "escalations",
+    "status-updates",
+    "omp"
+  ],
   "type": "module",
   "engines": {
     "node": ">=22",
@@ -9,8 +22,8 @@
     "bbPluginSdk": ">=0.6.255"
   },
   "bb": {
-    "name": "Colibri Coordinator",
-    "description": "Post agent status updates to Colibri project channels and route two-way escalations.",
+    "name": "Kinglet",
+    "description": "Post agent status updates to Colibri project channels and answer escalations directly from chat.",
     "branding": {
       "icon": "MessageSquare"
     },
@@ -19,8 +32,14 @@
       "skills"
     ]
   },
+  "bbMarketplace": {
+    "category": "notifications",
+    "secondaryCategories": [
+      "tasks-and-workflows"
+    ]
+  },
   "omp": {
-    "name": "omp-colibri",
+    "name": "kinglet",
     "extensions": [
       "./src/omp/index.ts"
     ],
@@ -28,7 +47,7 @@
       "enabled": {
         "type": "boolean",
         "default": true,
-        "description": "Enable Colibri coordination reporting in standalone OMP"
+        "description": "Enable Kinglet reporting to Colibri in standalone OMP"
       },
       "spaceDid": {
         "type": "string",
@@ -53,11 +72,15 @@
     }
   },
   "files": [
+    "LICENSE",
+    "PLUGIN_OVERVIEW.md",
+    "README.md",
+    "SETUP.md",
+    "DEVELOPMENT.md",
+    "skills",
     "src",
     "dist",
-    "skills",
-    "PLUGIN_OVERVIEW.md",
-    "README.md"
+    "docs"
   ],
   "scripts": {
     "test": "vitest run",

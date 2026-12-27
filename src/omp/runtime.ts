@@ -36,9 +36,9 @@ import {
 } from "./session-store.js";
 
 export const TOOL_NAMES = [
-  "colibri_post_status",
-  "colibri_escalate",
-  "colibri_resolve_escalation",
+  "kinglet_post_status",
+  "kinglet_escalate",
+  "kinglet_resolve_escalation",
 ] as const;
 
 /** Every session has its own store, so one key covers it, also after the session was branched. */
@@ -50,9 +50,9 @@ const READY_MS = 20_000;
 const MIN_RETRY_MS = 5_000;
 const MAX_RETRY_MS = 15 * 60_000;
 
-const CHANNEL_KEY = "colibri.omp.channel";
-const REPORTING_KEY = "colibri.omp.reporting";
-const POSTED_KEY = "colibri.omp.posted";
+const CHANNEL_KEY = "kinglet.omp.channel";
+const REPORTING_KEY = "kinglet.omp.reporting";
+const POSTED_KEY = "kinglet.omp.posted";
 
 export interface OmpDeps {
   connect: typeof connectColibri;
@@ -98,7 +98,7 @@ export class OmpRuntime {
   }
 
   get config(): OmpConfig {
-    if (!this.#config) throw new Error("Colibri isn't running in this session.");
+    if (!this.#config) throw new Error("Kinglet isn't running in this session.");
     return this.#config;
   }
 
@@ -154,7 +154,7 @@ export class OmpRuntime {
     for (const warning of warnings) this.logger.warn(warning);
     if (warnings.length > 0) {
       ctx.ui?.notify?.(
-        `Colibri: ${warnings[0]}${warnings.length > 1 ? " Run /colibri status for more." : ""}`,
+        `Kinglet: ${warnings[0]}${warnings.length > 1 ? " Run /kinglet status for more." : ""}`,
         "warning",
       );
     }
@@ -290,7 +290,7 @@ export class OmpRuntime {
     const { config } = this;
     const session = this.#session;
     const ctx = this.#ctx;
-    if (!session || !ctx) throw new Error("Colibri isn't running in this session.");
+    if (!session || !ctx) throw new Error("Kinglet isn't running in this session.");
 
     const client = await this.signIn({ spaceDid: config.spaceDid }, session, {
       holdCursors: () => signal.aborted || this.interactions.isMissingReplies,
@@ -377,14 +377,14 @@ export class OmpRuntime {
   async ready(): Promise<Connection> {
     if (this.#connection) return this.#connection;
     if (!this.#config || !this.reporting) {
-      throw new Error("Colibri reporting is off in this session. `/colibri enable` turns it on.");
+      throw new Error("Kinglet reporting is off in this session. `/kinglet enable` turns it on.");
     }
     if (!isOmpConfigured(this.#config)) throw new Error(configurationMessage(this.#config));
     if (!this.#connecting) {
-      throw new Error(`Colibri isn't connected: ${this.#lastError ?? "try again in a moment"}`);
+      throw new Error(`Kinglet isn't connected: ${this.#lastError ?? "try again in a moment"}`);
     }
     const connection = await within(this.#connecting, READY_MS);
-    if (!connection) throw new Error("Colibri is still connecting. Try again in a moment.");
+    if (!connection) throw new Error("Kinglet is still connecting. Try again in a moment.");
     return connection;
   }
 
@@ -424,7 +424,7 @@ export class OmpRuntime {
 
   // Posting ------------------------------------------------------------------------------
 
-  /** Where this session posts: `/colibri channel`, the settings, or `#proj-<directory>`. */
+  /** Where this session posts: `/kinglet channel`, the settings, or `#proj-<directory>`. */
   get projectChannel(): string {
     return (
       this.#session?.kv.get(CHANNEL_KEY) ||
@@ -496,11 +496,11 @@ export class OmpRuntime {
     const text = !this.active
       ? undefined
       : this.#connection
-        ? "Colibri: connected"
+        ? "Kinglet: connected"
         : this.#connecting
-          ? "Colibri: connecting"
-          : "Colibri: offline";
-    this.#ctx?.ui?.setStatus?.("colibri", text);
+          ? "Kinglet: connecting"
+          : "Kinglet: offline";
+    this.#ctx?.ui?.setStatus?.("kinglet", text);
   }
 }
 
@@ -523,6 +523,6 @@ async function within<T>(work: Promise<T>, ms: number): Promise<T | undefined> {
 /** OMP's log file. Writing to the terminal would break its interface. */
 function createLogger(pi: ExtensionAPI): CoreLogger {
   const at = (level: keyof CoreLogger) => (message: string, fields?: Record<string, unknown>) =>
-    pi.logger[level](`colibri: ${message}`, fields);
+    pi.logger[level](`kinglet: ${message}`, fields);
   return { debug: at("debug"), info: at("info"), warn: at("warn"), error: at("error") };
 }

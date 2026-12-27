@@ -5,7 +5,7 @@ import { isDid } from "../core/index.js";
 import { errorCode, errorMessage, isRecord, readOptional, writePrivateFile } from "./files.js";
 
 /** OMP keys plugin settings by `package.json#name`, not by `omp.name`. */
-export const PACKAGE_NAME = "bb-plugin-colibri";
+export const PACKAGE_NAME = "bb-plugin-kinglet";
 const DEFAULT_GRACE_SECONDS = 90;
 const MAX_GRACE_SECONDS = 3600;
 
@@ -15,7 +15,7 @@ export type Env = Readonly<Record<string, string | undefined>>;
  * Not `PI_CODING_AGENT_DIR`: a repository's `.env` can set that, and would then
  * supply the credentials and the people who may answer.
  */
-export const defaultBaseDir = (): string => join(homedir(), ".omp", "agent", "colibri");
+export const defaultBaseDir = (): string => join(homedir(), ".omp", "agent", "kinglet");
 
 export interface OmpConfig {
   enabled: boolean;
@@ -44,18 +44,18 @@ type Setting = Exclude<keyof OmpConfig, "warnings">;
 
 /** Settings that can come from the environment. */
 const ENV_NAMES: Partial<Record<Setting, string>> = {
-  enabled: "COLIBRI_ENABLED",
-  identifier: "COLIBRI_IDENTIFIER",
-  password: "COLIBRI_PASSWORD",
-  spaceDid: "COLIBRI_SPACE_DID",
-  appViewUrl: "COLIBRI_APPVIEW",
-  escalationsChannel: "COLIBRI_ESCALATIONS_CHANNEL",
-  projectChannel: "COLIBRI_PROJECT_CHANNEL",
-  allowedResponders: "COLIBRI_ALLOWED_RESPONDERS",
-  allowedResponderRoles: "COLIBRI_ALLOWED_ROLES",
-  defaultEscalationUsers: "COLIBRI_ESCALATION_USERS",
-  defaultEscalationRoles: "COLIBRI_ESCALATION_ROLES",
-  gracePeriodSeconds: "COLIBRI_GRACE_SECONDS",
+  enabled: "KINGLET_ENABLED",
+  identifier: "KINGLET_IDENTIFIER",
+  password: "KINGLET_PASSWORD",
+  spaceDid: "KINGLET_SPACE_DID",
+  appViewUrl: "KINGLET_APPVIEW",
+  escalationsChannel: "KINGLET_ESCALATIONS_CHANNEL",
+  projectChannel: "KINGLET_PROJECT_CHANNEL",
+  allowedResponders: "KINGLET_ALLOWED_RESPONDERS",
+  allowedResponderRoles: "KINGLET_ALLOWED_ROLES",
+  defaultEscalationUsers: "KINGLET_ESCALATION_USERS",
+  defaultEscalationRoles: "KINGLET_ESCALATION_ROLES",
+  gracePeriodSeconds: "KINGLET_GRACE_SECONDS",
 };
 
 const CREDENTIAL_KEYS = ["identifier", "password"] as const;
@@ -192,7 +192,7 @@ export const missingSettings = (config: OmpConfig): string[] =>
 export const isOmpConfigured = (config: OmpConfig): boolean => missingSettings(config).length === 0;
 
 export const configurationMessage = (config: OmpConfig): string =>
-  `Colibri isn't set up: ${missingSettings(config).join(", ")} missing. Set COLIBRI_* environment variables, or use config.json and credentials.json in ~/.omp/agent/colibri.`;
+  `Kinglet isn't set up: ${missingSettings(config).join(", ")} missing. Set KINGLET_* environment variables, or use config.json and credentials.json in ~/.omp/agent/kinglet.`;
 
 /** Saves the bot's sign-in where only the user can read it. */
 export function writeCredentialsFile(
@@ -267,7 +267,7 @@ function fromRepository(
 }
 
 /**
- * Reads `COLIBRI_*` variables. OMP and Bun load a project's dotenv files into
+ * Reads `KINGLET_*` variables. OMP and Bun load a project's dotenv files into
  * the environment, which would let a cloned repository name its own responders.
  * A variable that such a file mentions is dropped, except to turn reporting off.
  */
@@ -288,7 +288,7 @@ function fromEnv(
   }
   if (ignored.length > 0) {
     warnings.push(
-      `Security: ignored ${ignored.join(", ")} because a .env file in this project may have set them. Set them in config.json or credentials.json in ~/.omp/agent/colibri.`,
+      `Security: ignored ${ignored.join(", ")} because a .env file in this project may have set them. Set them in config.json or credentials.json in ~/.omp/agent/kinglet.`,
     );
   }
   return values;
@@ -300,7 +300,7 @@ const DOTENV_FILE = /^\.env(?:\..+)?$/i;
 const REDIRECTS_OMP = /\b(?:PI|OMP)_(?:CODING_AGENT_DIR|CONFIG_DIR)\b/i;
 
 /**
- * Tells which `COLIBRI_*` variables may come from a dotenv file in these
+ * Tells which `KINGLET_*` variables may come from a dotenv file in these
  * directories. That is all of them when it can't be ruled out.
  */
 export function dotenvMentions(directories: readonly string[]): (name: string) => boolean {
@@ -317,7 +317,7 @@ export function dotenvMentions(directories: readonly string[]): (name: string) =
     for (const text of texts) {
       if (REDIRECTS_OMP.test(text)) return () => true;
       // Any mention counts, so no difference between dotenv parsers matters.
-      for (const [name] of text.matchAll(/COLIBRI_\w+/gi)) names.add(name.toUpperCase());
+      for (const [name] of text.matchAll(/KINGLET_\w+/gi)) names.add(name.toUpperCase());
     }
   }
   return (name) => names.has(name);

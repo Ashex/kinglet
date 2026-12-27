@@ -161,7 +161,9 @@ export class ColibriRuntime {
     // A name is only worth a request when the setting could match one.
     const byId: ProjectRef = { id: thread.projectId, name: null };
     if (isBound(byId, this.#settings, this.#bindings)) return true;
-    if (this.#settings.projectChannelMap.size === 0) return false;
+    if (this.#settings.projectChannelMap.size === 0 && this.#settings.projectChannels.length === 0) {
+      return false;
+    }
     return isBound(await this.projectRef(thread.projectId), this.#settings, this.#bindings);
   }
 
