@@ -112,10 +112,10 @@ describe("deferral", () => {
 });
 
 describe("which sessions take part", () => {
-  it("activates the tools and connects once in a main session", async () => {
+  it("activates the tools and connects once in a main session without setting TUI status", async () => {
     const { omp, logins, start } = await started();
     expect(omp.activeTools).toEqual(["read", "bash", ...TOOL_NAMES]);
-    expect(omp.statuses.at(-1)).toBe("Kinglet: connected");
+    expect(omp.statuses).toEqual([]);
     expect(logins).toHaveLength(1);
     expect(logins[0]).toMatchObject({ identifier: "bot.test", spaceDid: SPACE, bot: true });
     await start();
@@ -190,7 +190,8 @@ describe("which sessions take part", () => {
     const setup = install();
     setup.failures.push(new Error("offline"), new Error("still offline"));
     await setup.start();
-    expect(setup.omp.statuses.at(-1)).toBe("Kinglet: offline");
+    expect(setup.omp.statuses).toEqual([]);
+    expect(await setup.omp.command("status")).toContain("not connected: offline");
     expect(await setup.omp.call("kinglet_post_status", { summary: "x" })).toMatchObject({
       isError: true,
       text: expect.stringContaining("offline"),
@@ -201,7 +202,8 @@ describe("which sessions take part", () => {
     expect(setup.logins).toHaveLength(2);
     await pass(1);
     expect(setup.logins).toHaveLength(3);
-    expect(setup.omp.statuses.at(-1)).toBe("Kinglet: connected");
+    expect(setup.omp.statuses).toEqual([]);
+    expect(await setup.omp.command("status")).toContain(`connected as ${BOT}`);
     await setup.omp.emit("session_shutdown");
 
     const next = await started({ home: setup.home, env: { KINGLET_IDENTIFIER: BOT } });

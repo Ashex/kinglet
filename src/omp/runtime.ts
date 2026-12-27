@@ -170,7 +170,6 @@ export class OmpRuntime {
       this.#connect();
       this.interactions.adoptPending(ctx);
     }
-    this.#showStatus();
   }
 
   /** Starts over with new settings, such as after joining a Space. */
@@ -268,7 +267,6 @@ export class OmpRuntime {
     const { signal } = this.#run;
     const connecting = this.#connectOnce(signal);
     this.#connecting = connecting;
-    this.#showStatus();
     connecting.then(
       () => {
         if (this.#connecting === connecting) this.#connecting = null;
@@ -281,7 +279,6 @@ export class OmpRuntime {
         this.logger.error("couldn't connect to Colibri", { error: this.#lastError, retryMs });
         this.#retry = setTimeout(() => this.#connect(failures + 1), retryMs);
         this.#retry.unref();
-        this.#showStatus();
       },
     );
   }
@@ -327,7 +324,6 @@ export class OmpRuntime {
       // First, so that no missed reply answers a prompt that is gone.
       this.interactions.closeOutdated(connection, ctx);
       this.background("catch up with Colibri", connection.coordinator.start());
-      this.#showStatus();
       this.logger.info("connected to Colibri", { did: client.did });
       return connection;
     } catch (error) {
@@ -490,17 +486,6 @@ export class OmpRuntime {
     });
     this.#session?.kv.set(POSTED_KEY, "1");
     return { ...result, warnings: [...notes, ...result.warnings] };
-  }
-
-  #showStatus(): void {
-    const text = !this.active
-      ? undefined
-      : this.#connection
-        ? "Kinglet: connected"
-        : this.#connecting
-          ? "Kinglet: connecting"
-          : "Kinglet: offline";
-    this.#ctx?.ui?.setStatus?.("kinglet", text);
   }
 }
 
