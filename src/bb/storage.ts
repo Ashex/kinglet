@@ -7,6 +7,9 @@ import {
   type CoordinatorStore,
   type EscalationRecord,
   EscalationRecordSchema,
+  type InboundResponseRecord,
+  InboundResponseRecordSchema,
+  type ListResponsesFilter,
   type ReplyAliasRecord,
   ReplyAliasRecordSchema,
   type StatusAnchorRecord,
@@ -23,7 +26,7 @@ const SESSION_KEY_PREFIX = "colibri.session.v1:";
 const CATCH_UP_KEY_PREFIX = "colibri.catchup.v1:";
 
 /** Append only: BB refuses changed or reordered statements. */
-const MIGRATIONS = [
+export const MIGRATIONS = [
   `CREATE TABLE sdk_kv (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -82,12 +85,37 @@ const MIGRATIONS = [
     status TEXT NOT NULL,
     updated_at INTEGER NOT NULL
   )`,
+  `ALTER TABLE project_bindings ADD COLUMN escalate_channel_ref TEXT`,
+  `ALTER TABLE project_bindings ADD COLUMN escalate_channel_name TEXT`,
+  `CREATE TABLE inbound_responses (
+    uri TEXT PRIMARY KEY,
+    response_id TEXT NOT NULL,
+    rkey TEXT NOT NULL,
+    scope_key TEXT NOT NULL,
+    channel_ref TEXT NOT NULL,
+    channel_name TEXT NOT NULL,
+    in_thread INTEGER NOT NULL,
+    author_did TEXT NOT NULL,
+    author_handle TEXT NOT NULL,
+    text TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    received_at INTEGER NOT NULL,
+    target_kind TEXT NOT NULL,
+    target_rkey TEXT NOT NULL,
+    parent_rkey TEXT,
+    attachment_count INTEGER NOT NULL
+  )`,
+  `CREATE INDEX inbound_responses_scope ON inbound_responses (scope_key, received_at, rkey)`,
+  `CREATE INDEX inbound_responses_msg ON inbound_responses (channel_ref, author_did, rkey)`,
 ];
 
 export interface ProjectBinding {
   projectId: string;
+  /** Where updates go. Empty, like the name, when only something else was bound. */
   channelRef: string;
   channelName: string;
+  escalateChannelRef: string | null;
+  escalateChannelName: string | null;
   escalationUsers: string[];
   escalationRoles: string[];
   updatedAt: number;
@@ -156,6 +184,8 @@ export class BbStorage {
       projectId: String(row.project_id),
       channelRef: String(row.channel_ref),
       channelName: String(row.channel_name),
+      escalateChannelRef: textOrNull(row.escalate_channel_ref),
+      escalateChannelName: textOrNull(row.escalate_channel_name),
       escalationUsers: JSON.parse(String(row.escalation_users_json)) as string[],
       escalationRoles: JSON.parse(String(row.escalation_roles_json)) as string[],
       updatedAt: Number(row.updated_at),
@@ -166,13 +196,16 @@ export class BbStorage {
     this.#db
       .prepare(
         `INSERT OR REPLACE INTO project_bindings
-          (project_id, channel_ref, channel_name, escalation_users_json, escalation_roles_json, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
+          (project_id, channel_ref, channel_name, escalate_channel_ref, escalate_channel_name,
+           escalation_users_json, escalation_roles_json, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         binding.projectId,
         binding.channelRef,
         binding.channelName,
+        binding.escalateChannelRef,
+        binding.escalateChannelName,
         JSON.stringify(binding.escalationUsers),
         JSON.stringify(binding.escalationRoles),
         binding.updatedAt,
@@ -328,6 +361,50 @@ export class SqliteCoordinatorStore implements CoordinatorStore {
     return row ? ReplyAliasRecordSchema.parse(toCamelCase(row)) : null;
   }
 
+  saveResponse(response: InboundResponseRecord): void {
+    const { inThread, ...rest } = InboundResponseRecordSchema.parse(response);
+    this.#save("inbound_responses", { ...rest, inThread: inThread ? 1 : 0 });
+  }
+
+  deleteResponse(uri: string): void {
+    this.#run("DELETE FROM inbound_responses WHERE uri = @uri", { uri });
+  }
+
+  getResponse(scopeKey: string, id: string): InboundResponseRecord | null {
+    const find = (column: "response_id" | "uri" | "rkey") =>
+      this.#responses(`scope_key = @scopeKey AND ${column} = @id LIMIT 2`, { scopeKey, id });
+    const [exact] = [...find("response_id"), ...find("uri")];
+    if (exact) return exact;
+
+    const sharing = find("rkey");
+    if (sharing.length > 1) {
+      throw new Error(
+        `Multiple responses share key "${id}"; use the full response ID from kinglet_list_responses.`,
+      );
+    }
+    return sharing[0] ?? null;
+  }
+
+  findResponseByMessage(
+    channelRef: string,
+    authorDid: string,
+    rkey: string,
+  ): InboundResponseRecord | null {
+    const where = "channel_ref = @channelRef AND author_did = @authorDid AND rkey = @rkey LIMIT 1";
+    return this.#responses(where, { channelRef, authorDid, rkey })[0] ?? null;
+  }
+
+  listResponses(
+    scopeKey: string,
+    { targetRkey, limit }: ListResponsesFilter = {},
+  ): InboundResponseRecord[] {
+    return this.#responses(
+      `scope_key = @scopeKey AND (@targetRkey IS NULL OR target_rkey = @targetRkey)
+       ORDER BY received_at DESC, rkey DESC LIMIT @limit`,
+      { scopeKey, targetRkey: targetRkey ?? null, limit: limit ?? -1 },
+    ).reverse();
+  }
+
   claimReply(replyKey: string): boolean {
     return (
       this.#run("INSERT OR IGNORE INTO processed_replies VALUES (@replyKey, 'claimed', @at)", {
@@ -360,6 +437,13 @@ export class SqliteCoordinatorStore implements CoordinatorStore {
     );
   }
 
+  #responses(where: string, params: Row): InboundResponseRecord[] {
+    return this.#all(`SELECT * FROM inbound_responses WHERE ${where}`, params).map((row) => {
+      const { inThread, ...rest } = toCamelCase(row);
+      return InboundResponseRecordSchema.parse({ ...rest, inThread: inThread === 1 });
+    });
+  }
+
   #escalation(where: string, params: Row): EscalationRecord | null {
     const row = this.#get(`SELECT * FROM escalations WHERE ${where} LIMIT 1`, params);
     return row ? toEscalation(row) : null;
@@ -387,6 +471,9 @@ export class SqliteCoordinatorStore implements CoordinatorStore {
     return this.#db.prepare(sql).all(params) as Row[];
   }
 }
+
+const textOrNull = (value: unknown): string | null =>
+  typeof value === "string" ? value : null;
 
 const toSnakeCase = (field: string): string =>
   field.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`);

@@ -8,7 +8,17 @@ import extension, { STATIC_KINGLET_PROMPT } from "../../src/omp/index.js";
 import { RESOLVED_IN_OMP, UI_ONLY_HINT } from "../../src/omp/interactions.js";
 import { TOOL_NAMES } from "../../src/omp/runtime.js";
 import { FileCoordinatorStore } from "../../src/omp/state.js";
-import { ALICE, BOB, BOT, ESCALATIONS, FakeColibri, PROJECT, SPACE } from "../core/fake-client.js";
+import {
+  ALICE,
+  BOB,
+  BOT,
+  ESCALATIONS,
+  FakeColibri,
+  PROJECT,
+  SPACE,
+  channel,
+  member,
+} from "../core/fake-client.js";
 import { FakeOmp, PromptDroppedError, cleanUp, install, settle, tempHome } from "./fixtures.js";
 
 afterEach(async () => {
@@ -79,7 +89,7 @@ describe("deferral", () => {
 
   it("can be overridden", () => {
     const setup = install({ env: { BB_THREAD_ID: "thr_1", KINGLET_OMP_FORCE: "1" } });
-    expect(installed(setup)).toEqual([3, 1, expect.any(Number)]);
+    expect(installed(setup)).toEqual([5, 1, expect.any(Number)]);
     expect(setup.omp.handlers.size).toBeGreaterThan(5);
     expect(
       installed(install({ env: { BB_THREAD_ID: "thr_1", KINGLET_OMP_FORCE: "true" } })),
@@ -93,7 +103,7 @@ describe("deferral", () => {
   ])("can't be overridden by a repository's %s with %s", (file, content) => {
     const home = tempHome();
     const env = { BB_THREAD_ID: "thr_1", KINGLET_OMP_FORCE: "1", PWD: home.cwd };
-    expect(installed(install({ home, env }))).toEqual([3, 1, expect.any(Number)]);
+    expect(installed(install({ home, env }))).toEqual([5, 1, expect.any(Number)]);
     home.write(join(home.cwd, file), content);
     expect(installed(install({ home, env }))).toEqual([0, 0, 0]);
   });
@@ -109,6 +119,26 @@ describe("deferral", () => {
       vi.unstubAllEnvs();
     }
   });
+});
+
+it("reads state files from before responses were kept", () => {
+  const home = tempHome();
+  const alias = {
+    replyRkey: "r1",
+    targetKind: "anchor" as const,
+    targetRkey: "a1",
+    channelRef: PROJECT,
+    createdAt: 1,
+  };
+  const file = home.write(stateFile(home.baseDir), {
+    anchors: [],
+    escalations: [],
+    reply_aliases: [alias],
+    processed_replies: [],
+  });
+  const store = new FileCoordinatorStore(file);
+  expect(store.getReplyAlias("r1")).toEqual(alias);
+  expect(store.listResponses("omp-session")).toEqual([]);
 });
 
 describe("which sessions take part", () => {
@@ -142,9 +172,11 @@ describe("which sessions take part", () => {
     expect(prompt).toBeUndefined();
     expect(omp.activeTools).toEqual(["read", "bash"]);
     for (const [name, params] of [
-      ["kinglet_post_status", { summary: "x" }],
-      ["kinglet_escalate", { reason: "x" }],
-      ["kinglet_resolve_escalation", { escalationRkey: "x" }],
+      ["kinglet_update", { message: "x" }],
+      ["kinglet_escalate", { message: "x" }],
+      ["kinglet_respond", { target: "x", message: "x" }],
+      ["kinglet_list_responses", {}],
+      ["kinglet_react", { target: "x", emoji: "x" }],
     ] as const) {
       expect(await omp.call(name, params)).toMatchObject({
         isError: true,
@@ -167,7 +199,7 @@ describe("which sessions take part", () => {
 
   it("neither connects nor writes before it is set up, and says what is missing", async () => {
     const { omp, logins, home } = await started({ env: { KINGLET_SPACE_DID: "" } });
-    const result = await omp.call("kinglet_post_status", { summary: "x" });
+    const result = await omp.call("kinglet_update", { message: "x" });
     expect(result).toMatchObject({ isError: true, text: expect.stringContaining("spaceDid") });
     expect(logins).toEqual([]);
     expect(omp.activeTools).toEqual(["read", "bash"]);
@@ -192,7 +224,7 @@ describe("which sessions take part", () => {
     await setup.start();
     expect(setup.omp.statuses).toEqual([]);
     expect(await setup.omp.command("status")).toContain("not connected: offline");
-    expect(await setup.omp.call("kinglet_post_status", { summary: "x" })).toMatchObject({
+    expect(await setup.omp.call("kinglet_update", { message: "x" })).toMatchObject({
       isError: true,
       text: expect.stringContaining("offline"),
     });
@@ -224,9 +256,11 @@ describe("tools", () => {
       })),
     ).toEqual(
       [
-        ["kinglet_post_status", "Kinglet Status"],
+        ["kinglet_update", "Kinglet Update"],
         ["kinglet_escalate", "Kinglet Escalate"],
-        ["kinglet_resolve_escalation", "Kinglet Resolve"],
+        ["kinglet_respond", "Kinglet Respond"],
+        ["kinglet_list_responses", "Kinglet Responses"],
+        ["kinglet_react", "Kinglet React"],
       ].map(([name, label]) => ({
         name,
         label,
@@ -238,48 +272,147 @@ describe("tools", () => {
     const accepts = (tool: string, params: unknown) =>
       ((tools.get(tool) as ToolDefinition).parameters as unknown as z.ZodType).safeParse(params)
         .success;
-    expect(accepts("kinglet_post_status", { summary: "Done" })).toBe(true);
-    expect(accepts("kinglet_post_status", { summary: "  " })).toBe(false);
-    expect(accepts("kinglet_escalate", { reason: "r", severity: "critical" })).toBe(true);
-    expect(accepts("kinglet_escalate", { reason: "r", severity: "panic" })).toBe(false);
+    expect(accepts("kinglet_update", { message: "Done" })).toBe(true);
+    expect(accepts("kinglet_update", { message: "  " })).toBe(false);
+    expect(accepts("kinglet_list_responses", { limit: 100 })).toBe(true);
+    expect(accepts("kinglet_list_responses", { limit: 101 })).toBe(false);
+    for (const tool of tools.values()) {
+      const { shape } = tool.parameters as unknown as z.ZodObject;
+      expect(Object.keys(shape)).not.toContain("channel");
+    }
   });
 
-  it("posts an update, its details and follow-ups in one thread", async () => {
+  it("posts flat updates without a thread", async () => {
     const { omp, colibri, texts } = await started();
-    const post = await omp.call("kinglet_post_status", {
-      summary: "Tests pass",
-      details: "All 12",
-      phase: "Tests",
+    const post = await omp.call("kinglet_update", { message: "**Tests** pass" });
+    const { rkey: anchorRkey } = colibri.sent[0] ?? {};
+    expect(post).toEqual({
+      text: `Posted update ${anchorRkey}.`,
+      isError: false,
+      details: { anchorRkey, channelRef: PROJECT },
     });
-    const again = await omp.call("kinglet_post_status", { summary: "Merged", followUp: true });
-    expect(post).toMatchObject({ isError: false, details: { kind: "anchor", channelRef: PROJECT } });
-    expect(again.details).toMatchObject({
-      kind: "follow_up",
-      anchorRkey: post.details.anchorRkey,
-    });
-    expect(texts(PROJECT)).toEqual([expect.stringMatching(/Tests[\s\S]*Tests pass/)]);
-    expect(texts(colibri.threads[0]?.space ?? "")).toEqual(["All 12", "Merged"]);
+    expect(texts(PROJECT)).toEqual(["Tests pass"]);
+    expect(colibri.threads).toEqual([]);
   });
 
-  it("escalates a question, and closes only what the agent opened", async () => {
-    const { omp, colibri, texts } = await started();
-    const { details, text } = await omp.call("kinglet_escalate", {
-      reason: "Two schemas fit",
-      question: "A or B?",
+  it("escalates to the directory's channel and people", async () => {
+    const home = tempHome();
+    home.write(join(home.baseDir, "config.json"), {
+      defaultEscalationUsers: ["bob.test"],
+      projectChannelMap: {
+        "my-app": { escalateChannel: "proj-foo", escalationUsers: ["alice.test"] },
+      },
     });
-    expect(texts(ESCALATIONS)[0]).toMatch(/Two schemas fit[\s\S]*A or B\?/);
-    expect(text).toContain(details.escalationRkey);
-    const escalationRkey = details.escalationRkey;
-    expect(await omp.call("kinglet_resolve_escalation", { escalationRkey, note: "A" })).toMatchObject(
-      { isError: false, details: { resolved: true } },
+    const colibri = new FakeColibri();
+    colibri.members = [member(ALICE, "alice.test"), member(BOB, "bob.test")];
+    const { omp, texts } = await started({ home, colibri });
+    const { text } = await omp.call("kinglet_escalate", { message: "A or B?" });
+    expect(text).toBe(`Posted escalation ${colibri.sent[0]?.rkey}.`);
+    expect(texts(PROJECT)).toEqual([expect.stringMatching(/^@alice\.test\s+A or B\?$/)]);
+  });
+
+  it.each<[string, Record<string, string>, string]>([
+    ["whoever may answer when no tags are set", { KINGLET_ALLOWED_ROLES: "Ops" }, "@alice.test @Ops"],
+    ["only the tags that are set", { KINGLET_ESCALATION_USERS: "bob.test" }, "@bob.test"],
+  ])("escalate to %s", async (_what, env, tags) => {
+    const colibri = new FakeColibri();
+    colibri.members = [member(ALICE, "alice.test"), member(BOB, "bob.test")];
+    colibri.roles = [{ rkey: "ops", name: "Ops", mentionable: true }];
+    const { omp, texts } = await started({ colibri, env });
+    await omp.call("kinglet_escalate", { message: "A or B?" });
+    expect(texts(ESCALATIONS)).toEqual([`${tags}\n\nA or B?`]);
+  });
+
+  it("open a thread to add to an update, and post again in the same one", async () => {
+    const { omp, colibri } = await started();
+    const { details } = await omp.call("kinglet_update", { message: "Started" });
+    const target = String(details.anchorRkey);
+    for (const message of ["One", "Two"]) {
+      expect(await omp.call("kinglet_respond", { target, message })).toMatchObject({
+        isError: false,
+        details: { inThread: true },
+      });
+    }
+    const [thread] = colibri.threads;
+    expect(thread).toMatchObject({ name: "Started", anchor: { rkey: target } });
+    expect(colibri.sent.slice(1).map(({ channelRef }) => channelRef)).toEqual([
+      thread?.space,
+      thread?.space,
+    ]);
+    expect(colibri.calls.createThread).toBe(1);
+  });
+
+  it("ask for a channel instead of guessing one from the directory", async () => {
+    const home = tempHome();
+    home.write(join(home.baseDir, "config.json"), { escalationsChannel: "" });
+    const colibri = new FakeColibri();
+    colibri.channels.push(channel("guess", "proj-my-app"));
+    const { omp } = await started({ home, colibri, env: { KINGLET_PROJECT_CHANNEL: "" } });
+    for (const [tool, message] of [
+      ["kinglet_update", "No updates channel is set"],
+      ["kinglet_escalate", "No escalations channel is set"],
+    ] as const) {
+      expect(await omp.call(tool, { message: "x" })).toMatchObject({
+        isError: true,
+        text: expect.stringContaining(message),
+      });
+    }
+    expect(await omp.command("status")).toMatch(/Updates: no channel set\nEscalations: no channel set/);
+    expect(await omp.command("test")).toContain("no channel to post in");
+    expect(colibri.sent).toEqual([]);
+  });
+
+  it("respond to people, react, and resolve what the agent opened", async () => {
+    const { omp, colibri, reply } = await started();
+    const { details } = await omp.call("kinglet_escalate", { message: "A or B?" });
+    const target = String(details.escalationRkey);
+    await reply(target, "B");
+    const [response] = (await omp.call("kinglet_list_responses", {})).details
+      .responseIds as string[];
+    colibri.reactions.length = 0;
+    expect(await omp.call("kinglet_react", { target: response, emoji: "👀 " })).toMatchObject({
+      text: `Reacted with 👀 to ${response}.`,
+    });
+    expect(colibri.reactions).toEqual([
+      { target: { space: ESCALATIONS, did: ALICE, rkey: response }, emoji: "👀" },
+    ]);
+
+    const answered = await omp.call("kinglet_respond", {
+      target: response,
+      message: "On it",
+      resolve: true,
+    });
+    const sent = colibri.sent.at(-1);
+    expect(sent).toMatchObject({ text: "On it", parent: { did: ALICE, rkey: response } });
+    expect(answered.text).toBe(
+      `Replied to escalation ${target} with ${sent?.rkey}. Resolved ${target}.`,
     );
-    expect(await omp.call("kinglet_resolve_escalation", { escalationRkey })).toMatchObject({
+    expect(await omp.call("kinglet_respond", { target, resolve: true })).toMatchObject({
+      text: `${target} was already resolved.`,
       details: { resolved: false },
     });
-    expect(
-      await omp.call("kinglet_resolve_escalation", { escalationRkey: "nope" }),
-    ).toMatchObject({ isError: true });
-    expect(colibri.sent.some((message) => message.text.includes("A"))).toBe(true);
+    expect(await omp.call("kinglet_respond", { target: "nope", resolve: true })).toMatchObject({
+      isError: true,
+    });
+    expect(colibri.threads).toEqual([]);
+  });
+
+  it("list responses after a restart, even without a connection", async () => {
+    const { omp, reply, home } = await started();
+    expect((await omp.call("kinglet_list_responses", {})).text).toBe(
+      "No responses received for this thread.",
+    );
+    const { details } = await omp.call("kinglet_escalate", { message: "A or B?" });
+    await reply(String(details.escalationRkey), "Take B");
+    await omp.emit("session_shutdown");
+
+    const next = install({ home });
+    next.failures.push(new Error("offline"));
+    await next.start();
+    const { text } = await next.omp.call("kinglet_list_responses", {
+      target: details.escalationRkey,
+    });
+    expect(text).toMatch(/from @alice\.test at .*\nRe: escalation \S+ \[open\] \| #escalations\n {2}Take B$/);
   });
 });
 
@@ -459,6 +592,17 @@ describe("approvals", () => {
   });
 });
 
+it("leaves prompts in OMP when no escalations channel is set, and doesn't keep trying", async () => {
+  fakeTime();
+  const home = tempHome();
+  home.write(join(home.baseDir, "config.json"), { escalationsChannel: "" });
+  const { omp, colibri } = await started({ home });
+  await omp.requestApproval();
+  await pass(GRACE_MS + 120_000);
+  expect(colibri.sent).toEqual([]);
+  expect(omp.logs.filter((line) => line.includes("no escalations channel"))).toHaveLength(1);
+});
+
 describe("plan reviews", () => {
   it("offer what can be chosen, but not saving", async () => {
     const { post } = await escalatedReview();
@@ -523,15 +667,15 @@ describe("plan reviews", () => {
 
 describe("replies to the agent", () => {
   it.each([
-    ["an escalation", "kinglet_escalate", { reason: "A or B?" }, "escalationRkey"],
-    ["an update", "kinglet_post_status", { summary: "Started" }, "anchorRkey"],
+    ["an escalation", "kinglet_escalate", { message: "A or B?" }, "escalationRkey"],
+    ["an update", "kinglet_update", { message: "Started" }, "anchorRkey"],
   ])("arrive as an aside, from %s", async (_name, tool, params, key) => {
     const { omp, reply } = await started();
     const { details } = await omp.call(tool, params);
     await reply(String(details[key]), "Take B");
     expect(omp.sent).toEqual([
       expect.objectContaining({
-        text: expect.stringMatching(/^\[Colibri reply from[\s\S]*Take B/),
+        text: expect.stringMatching(/^\[Colibri reply \S+ from[\s\S]*Take B/),
         options: { deliverAs: "aside" },
       }),
     ]);
@@ -539,16 +683,40 @@ describe("replies to the agent", () => {
 
   it("arrive from an update's thread", async () => {
     const { omp, colibri } = await started();
-    await omp.call("kinglet_post_status", { summary: "Started", details: "More" });
-    const thread = colibri.threads[0]?.space ?? "";
-    colibri.emitMessage(colibri.say(thread, ALICE, "Skip the docs"));
+    const { details } = await omp.call("kinglet_update", { message: "Started" });
+    const target = String(details.anchorRkey);
+    const thread = colibri.openThread(PROJECT, target);
+    colibri.emitLive({ $type: "threadEvent", event: "create", thread } as never);
     await settle();
+    colibri.emitMessage(colibri.say(thread.space, ALICE, "Skip the docs"));
+    await settle();
+    await omp.call("kinglet_respond", { target, message: "Skipped" });
+    expect(colibri.sent.at(-1)).toMatchObject({ channelRef: thread.space, text: "Skipped" });
     expect(omp.sent.map(({ text }) => text)).toEqual([expect.stringContaining("Skip the docs")]);
+  });
+
+  it("can be answered in the running turn, before OMP says they were delivered", async () => {
+    const { omp, colibri, reply } = await started();
+    const { details } = await omp.call("kinglet_update", { message: "Started" });
+    let finish = () => {};
+    omp.send = () => new Promise((resolve) => (finish = resolve));
+    await reply(String(details.anchorRkey), "Skip the docs");
+    expect(omp.sent).toHaveLength(1);
+    expect(colibri.reactions).toEqual([]); // Not delivered yet.
+
+    const [target] = (await omp.call("kinglet_list_responses", {})).details.responseIds as string[];
+    await omp.call("kinglet_react", { target, emoji: "👀" });
+    expect(colibri.reactions).toEqual([expect.objectContaining({ emoji: "👀" })]);
+    await omp.call("kinglet_respond", { target, message: "Skipped" });
+    expect(colibri.sent.at(-1)).toMatchObject({ text: "Skipped", parent: { did: ALICE, rkey: target } });
+    finish();
+    await settle();
+    expect(colibri.reactions).toHaveLength(2);
   });
 
   it("are tried again after OMP dropped them, and then not repeated", async () => {
     const { omp, reply, home } = await started();
-    const { details } = await omp.call("kinglet_escalate", { reason: "A or B?" });
+    const { details } = await omp.call("kinglet_escalate", { message: "A or B?" });
     omp.send = async () => {
       throw new PromptDroppedError("dropped");
     };
@@ -571,7 +739,7 @@ describe("replies to the agent", () => {
 
   it("count as delivered when the turn starts, not when it ends", async () => {
     const { omp, colibri, reply, home } = await started();
-    const { details } = await omp.call("kinglet_escalate", { reason: "A or B?" });
+    const { details } = await omp.call("kinglet_escalate", { message: "A or B?" });
     // In an idle session, OMP runs the whole turn before the call returns.
     let startTurn = async () => {};
     let endTurn = () => {};
@@ -612,8 +780,8 @@ describe("replies to the agent", () => {
     writeFileSync(outside, "top-secret");
     symlinkSync(outside, join(home.cwd, "escape.txt"));
 
-    const posted = await omp.call("kinglet_post_status", {
-      summary: "Screenshot",
+    const posted = await omp.call("kinglet_update", {
+      message: "Screenshot",
       files: [{ path: "shot.png", alt: "Mockup" }],
     });
     expect(posted).toMatchObject({ isError: false, text: expect.stringContaining("(1 file)") });
@@ -623,7 +791,7 @@ describe("replies to the agent", () => {
     });
 
     const esc = await omp.call("kinglet_escalate", {
-      reason: "Review image",
+      message: "Review image",
       files: [{ path: shot }],
     });
     expect(esc.isError).toBe(false);
@@ -631,7 +799,7 @@ describe("replies to the agent", () => {
 
     for (const bad of [outside, "../secret.txt", "escape.txt"]) {
       expect(
-        await omp.call("kinglet_post_status", { summary: "x", files: [{ path: bad }] }),
+        await omp.call("kinglet_update", { message: "x", files: [{ path: bad }] }),
       ).toMatchObject({ isError: true, text: expect.stringContaining("working directory") });
     }
   });
@@ -645,7 +813,7 @@ describe("replies to the agent", () => {
     colibri.putBlob(pngUrl, png);
     colibri.putBlob(pdfUrl, pdf);
 
-    const { details } = await omp.call("kinglet_escalate", { reason: "Share design" });
+    const { details } = await omp.call("kinglet_escalate", { message: "Share design" });
     await reply(String(details.escalationRkey), "Here it is", ALICE, undefined, [
       {
         url: pngUrl,
@@ -675,7 +843,7 @@ describe("replies to the agent", () => {
     expect(content).toEqual([
       {
         type: "text",
-        text: expect.stringMatching(/\[Colibri reply from @alice\.test in #escalations\][\s\S]*Here it is[\s\S]*design\.png — alt: Header[\s\S]*brief\.pdf \(application\/pdf/),
+        text: expect.stringMatching(/\[Colibri reply \S+ from @alice\.test in #escalations\][\s\S]*Here it is[\s\S]*design\.png — alt: Header[\s\S]*brief\.pdf \(application\/pdf/),
       },
       {
         type: "image",
@@ -701,8 +869,15 @@ describe("lifecycle", () => {
   });
   const posted = async (options: Parameters<typeof install>[0] = {}) => {
     const setup = await started(options);
-    await setup.omp.call("kinglet_post_status", { summary: "Started" });
+    await setup.omp.call("kinglet_update", { message: "Started" });
     return setup;
+  };
+
+  /** Like `posted`, with reports about the end of a turn and goals turned on. */
+  const notifying = () => {
+    const home = tempHome();
+    home.write(join(home.baseDir, "config.json"), { autoNotifyOnSettled: true });
+    return home;
   };
 
   it("adds the same system prompt to every prompt, and to nothing else", async () => {
@@ -718,8 +893,8 @@ describe("lifecycle", () => {
     expect(await omp.emit("before_agent_start", prompt("prompt"))).toBeUndefined();
   });
 
-  it("posts the outcome once the agent is really done", async () => {
-    const { omp, colibri } = await posted();
+  it("posts the outcome below the latest update once the agent is really done", async () => {
+    const { omp, colibri } = await posted({ home: notifying() });
     await omp.emit("agent_end", { ...answer("not yet"), willContinue: true });
     await omp.emit("agent_end", { ...answer("not yet"), awaitingAsyncWork: true });
     await omp.emit("agent_end", answer("not yet", "aborted"));
@@ -730,28 +905,31 @@ describe("lifecycle", () => {
     await settle();
     expect(colibri.sent).toHaveLength(2);
     expect(colibri.sent[1]?.text).toMatch(/Finished[\s\S]*All fixed/);
-    expect(colibri.sent[1]?.channelRef).toBe(colibri.threads[0]?.space);
+    expect(colibri.sent[1]).toMatchObject({
+      channelRef: PROJECT,
+      parent: { did: BOT, rkey: colibri.sent[0]?.rkey },
+    });
+    expect(colibri.threads).toEqual([]);
   });
 
   it("says when the agent stopped to wait for an answer", async () => {
-    const { omp, colibri } = await started();
-    await omp.call("kinglet_escalate", { reason: "A or B?" });
+    const { omp, colibri } = await started({ home: notifying() });
+    await omp.call("kinglet_escalate", { message: "A or B?" });
     await omp.emit("agent_end", answer("I asked"));
     await settle();
     expect(colibri.sent.at(-1)?.text).toContain("Waiting for an answer");
   });
 
-  it("stays quiet about sessions that never posted, and when turned off", async () => {
-    const silent = await started();
+  it("stays quiet about sessions that never posted, and by default", async () => {
+    const silent = await started({ home: notifying() });
     await silent.omp.emit("agent_end", answer("Hi"));
     await silent.omp.emit("auto_retry_end", { success: false, finalError: "overloaded" });
     await settle();
     expect(silent.colibri.sent).toEqual([]);
 
-    const home = tempHome();
-    home.write(join(home.baseDir, "config.json"), { autoNotifyOnSettled: false });
-    const off = await posted({ home });
+    const off = await posted();
     await off.omp.emit("agent_end", answer("Hi"));
+    await off.omp.emit("goal_updated", { goal: { id: "g", objective: "Ship it", status: "active" } });
     await settle();
     expect(off.colibri.sent).toHaveLength(1);
   });
@@ -768,7 +946,7 @@ describe("lifecycle", () => {
   });
 
   it("reports a goal's milestones, not its usage", async () => {
-    const { omp, colibri } = await posted();
+    const { omp, colibri } = await posted({ home: notifying() });
     const goal = (status: string, tokensUsed: number) =>
       omp.emit("goal_updated", { goal: { id: "g", objective: "Ship it", status, tokensUsed } });
     await goal("active", 1);
@@ -840,7 +1018,7 @@ describe("closing and changing sessions", () => {
 
   it("switches to another session's state, with the same sign-in slot", async () => {
     const { omp, logins, closed, home, reply } = await started();
-    const { details } = await omp.call("kinglet_escalate", { reason: "A or B?" });
+    const { details } = await omp.call("kinglet_escalate", { message: "A or B?" });
     omp.sessionId = "session-2";
     await omp.emit("session_switch");
     await settle();
@@ -862,7 +1040,7 @@ describe("closing and changing sessions", () => {
 
   it.each(["session_branch", "session_tree"])("keeps all state across %s", async (event) => {
     const { omp, logins, home, reply } = await started();
-    const { details } = await omp.call("kinglet_escalate", { reason: "A or B?" });
+    const { details } = await omp.call("kinglet_escalate", { message: "A or B?" });
     await reply(String(details.escalationRkey), "Take B");
     if (event === "session_branch") omp.sessionId = "session-2";
     await omp.emit(event);
@@ -881,7 +1059,7 @@ describe("closing and changing sessions", () => {
   it("delivers replies that came while OMP was closed, once", async () => {
     const colibri = new FakeColibri();
     const first = await started({ colibri });
-    const { details } = await first.omp.call("kinglet_escalate", { reason: "A or B?" });
+    const { details } = await first.omp.call("kinglet_escalate", { message: "A or B?" });
     await first.omp.emit("session_shutdown");
     colibri.say(ESCALATIONS, ALICE, "Take B", { did: BOT, rkey: String(details.escalationRkey) });
 
@@ -897,7 +1075,7 @@ describe("closing and changing sessions", () => {
   ])("delivers a reply after a restart that %s", async (_name, whileClosing) => {
     const colibri = new FakeColibri();
     const { omp, control, reply, home } = await started({ colibri });
-    const { details } = await omp.call("kinglet_escalate", { reason: "A or B?" });
+    const { details } = await omp.call("kinglet_escalate", { message: "A or B?" });
     const answer = () => reply(String(details.escalationRkey), "Take B");
     if (whileClosing) {
       control.drain = async () => {
@@ -931,7 +1109,7 @@ describe("closing and changing sessions", () => {
     const setup = install();
     setup.omp.saved = false;
     await setup.start();
-    await setup.omp.call("kinglet_post_status", { summary: "Started" });
+    await setup.omp.call("kinglet_update", { message: "Started" });
     expect(setup.colibri.sent).toHaveLength(1);
     expect(existsSync(join(setup.home.baseDir, "sessions"))).toBe(false);
   });
@@ -961,11 +1139,34 @@ describe("/kinglet", () => {
     expect(await omp.command("status")).toContain("connected as");
   });
 
+  it("chooses both channels of the session, also when resumed", async () => {
+    const { omp, home } = await started();
+    expect(await omp.command("channel --escalate proj-foo")).toBe(
+      "This session now escalates in #proj-foo.",
+    );
+    expect(await omp.command("channel")).toBe(`Updates: proj-foo\nEscalations: ${PROJECT}`);
+    expect(await omp.command("channel escalations nope")).toContain("doesn't exist");
+    expect(await omp.command("channel")).toContain("Updates: proj-foo");
+    for (const wrong of ["a b c", "--update", "a --update b", "--update --escalate x"]) {
+      expect(await omp.command(`channel ${wrong}`), wrong).toContain("Usage");
+    }
+    expect(await omp.command("channel #escalations proj-foo")).toBe(
+      "This session now posts in #escalations.\nThis session now escalates in #proj-foo.",
+    );
+    await omp.emit("session_shutdown");
+
+    const next = await started({ home });
+    await next.omp.call("kinglet_update", { message: "News" });
+    await next.omp.call("kinglet_escalate", { message: "Help" });
+    expect(next.texts(ESCALATIONS)).toEqual(["News"]);
+    expect(next.texts(PROJECT)).toEqual(["@alice.test\n\nHelp"]);
+  });
+
   it("chooses the session's channel", async () => {
     const { omp, texts } = await started();
     expect(await omp.command("channel nope")).toContain("doesn't exist");
     await omp.command("channel #escalations");
-    await omp.call("kinglet_post_status", { summary: "Here" });
+    await omp.call("kinglet_update", { message: "Here" });
     expect(texts(ESCALATIONS)).toEqual(["Here"]);
   });
 

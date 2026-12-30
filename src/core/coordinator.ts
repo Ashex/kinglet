@@ -1,11 +1,7 @@
+import { createHash } from "node:crypto";
 import { isThreadSpace, parseSpace } from "@colibri-social/lib";
 import type { ResolvedChannel, SpaceDirectory } from "./directory.js";
-import {
-  type RichMessage,
-  type RichPart,
-  chunkMarkdownMessages,
-  truncateUtf8,
-} from "./facets.js";
+import { type RichMessage, chunkMarkdownMessages, truncateUtf8 } from "./facets.js";
 import type {
   ColibriClientLike,
   CoordinatorLiveEvent,
@@ -14,21 +10,26 @@ import type {
   EscalationKind,
   EscalationRecord,
   InboundMatch,
+  InboundResponseRecord,
   IncomingMessage,
   MatchVia,
+  MessageAnchor,
   OutgoingFile,
   ReplyAliasRecord,
   StatusAnchorRecord,
   ThreadInfo,
 } from "./types.js";
 
-const MAX_THREAD_TITLE_BYTES = 128;
 const THREAD_PAGE_SIZE = 100;
 const MAX_THREAD_PAGES = 50;
 const DEFAULT_ANCHOR_WINDOW_MS = 14 * 24 * 60 * 60_000;
-const DEFAULT_THREAD_TITLE = "Status follow-up";
 const MENTION_ROLES = "mention.roles";
+const MAX_THREAD_TITLE_BYTES = 128;
+const DEFAULT_THREAD_TITLE = "Status follow-up";
+const DEFAULT_ESCALATION_THREAD_TITLE = "Escalation follow-up";
 const DONE_EMOJI = "✅";
+const DEFAULT_LISTED_RESPONSES = 20;
+const MAX_LISTED_RESPONSES = 100;
 
 /** What the host did with a reply. Throw instead when delivery should be tried again. */
 export type InboundReplyResult =
@@ -54,28 +55,19 @@ export interface ColibriCoordinatorOptions {
 export interface PostStatusInput {
   /** The thread or session the update belongs to. Replies are routed by it. */
   scopeKey: string;
-  /** Channel name or reference. Follow-ups go to their anchor's channel instead. */
+  /** Channel name or reference. */
   projectChannel: string;
   markdown: string;
-  header?: readonly RichPart[];
-  /** Posts into the thread of the scope's latest update. Without one, posts flat. */
-  followUp?: boolean;
-  /** Posts into the thread of this update. */
-  followUpTo?: string;
-  threadTitle?: string;
   files?: OutgoingFile[];
 }
 
 export interface PostStatusResult {
-  kind: "anchor" | "follow_up";
   anchorRkey: string;
   /** Every message sent, in order. */
   rkeys: string[];
   channelRef: string;
-  threadSpaceRef: string | null;
+  channelName: string;
 }
-
-export type EscalationSeverity = "info" | "warning" | "critical";
 
 export interface EscalateInput {
   scopeKey: string;
@@ -83,14 +75,9 @@ export interface EscalateInput {
   /** Escalating an interaction that is already open returns the open escalation. */
   interactionId?: string;
   escalationsChannel: string;
-  projectChannel?: string;
-  severity: EscalationSeverity;
-  reason: string;
-  question?: string;
+  markdown: string;
   mentionUsers?: readonly string[];
   mentionRoles?: readonly string[];
-  /** Link to the agent's thread. Loopback URLs are left out. */
-  threadUrl?: string | null;
   metadata?: unknown;
   files?: OutgoingFile[];
 }
@@ -99,6 +86,40 @@ export interface EscalateResult {
   escalation: EscalationRecord;
   created: boolean;
   warnings: string[];
+}
+
+export interface RespondInput {
+  scopeKey: string;
+  /** A response ID, or the key of an escalation, an update or one of the bot's replies. */
+  target: string;
+  markdown?: string;
+  /** Closes the agent escalation the target belongs to, after sending any message. */
+  resolve?: boolean;
+  files?: OutgoingFile[];
+  /** `false` replies inline below one of the bot's posts that has no thread yet. */
+  openThread?: boolean;
+}
+
+export interface RespondResult {
+  targetKind: "escalation" | "update";
+  rootRkey: string;
+  /** Every message sent, in order. */
+  rkeys: string[];
+  channelRef: string;
+  inThread: boolean;
+  /** `false` when it was already resolved. */
+  resolved: boolean;
+}
+
+export interface ReactInput {
+  scopeKey: string;
+  target: string;
+  emoji: string;
+}
+
+export interface ReactResult {
+  targetKind: "response" | "escalation" | "update" | "reply";
+  rkey: string;
 }
 
 /** What became of an incoming message. */
@@ -114,6 +135,24 @@ type Target =
   | { kind: "escalation"; record: EscalationRecord }
   | { kind: "status"; record: StatusAnchorRecord };
 
+interface MessageKey {
+  did: string;
+  rkey: string;
+}
+
+interface ReplyPlace {
+  channelRef: string;
+  /** Left out for a thread as a whole. */
+  parent?: MessageKey;
+}
+
+/** What a reply answers, and which escalation or update it belongs to. */
+type Destination = { root: Target } & (
+  | { place: ReplyPlace }
+  /** One of the bot's posts in a channel. The reply goes in a thread. */
+  | { threadOn: { space: string; rkey: string } }
+);
+
 type UnlocatedMatch = InboundMatch extends infer Match
   ? Match extends InboundMatch
     ? Omit<Match, "displayLocation">
@@ -124,12 +163,6 @@ interface Unsettled {
   message: IncomingMessage;
   failed: boolean;
 }
-
-const SEVERITY_BADGES: Record<EscalationSeverity, string> = {
-  info: "ℹ️ **Input needed**",
-  warning: "⚠️ **Escalation**",
-  critical: "🚨 **Critical escalation**",
-};
 
 /** Posts status updates and escalations, and routes human replies back to the host. */
 export class ColibriCoordinator {
@@ -143,8 +176,9 @@ export class ColibriCoordinator {
   readonly #now: () => number;
 
   readonly #threadWatchers = new Map<string, () => void>();
-  readonly #creatingThreads = new Map<string, Promise<string>>();
   readonly #escalating = new Map<string, Promise<EscalateResult>>();
+  /** Threads being opened, by the key of their escalation or update. */
+  readonly #creatingThreads = new Map<string, Promise<string>>();
   /** Replies claimed or failed but not delivered. Thread cursors never move past them. */
   readonly #unsettled = new Map<string, Unsettled>();
   readonly #handling = new Set<Promise<IncomingResult>>();
@@ -214,7 +248,7 @@ export class ColibriCoordinator {
   async sendDirect(
     channelRef: string,
     message: RichMessage,
-    options: { parent?: { did: string; rkey: string }; files?: OutgoingFile[] } = {},
+    options: { parent?: MessageKey; files?: OutgoingFile[] } = {},
   ): Promise<string> {
     const { rkey } = await this.#client.sendViaOutbox({
       channelRef,
@@ -229,24 +263,10 @@ export class ColibriCoordinator {
     return rkey;
   }
 
+  /** Posts an update flat in the channel. What doesn't fit in one message follows as replies. */
   async postStatus(input: PostStatusInput): Promise<PostStatusResult> {
-    const messages = chunkMarkdownMessages(input.markdown, undefined, { header: input.header });
-    const [first, ...overflow] = messages;
-    if (!first) throw new Error("a status update needs some text");
-
-    const anchor = this.#followUpAnchor(input);
-    if (anchor) {
-      const threadSpaceRef = await this.#ensureAnchorThread(anchor, input.threadTitle);
-      const rkeys = await this.#sendAll(threadSpaceRef, messages, { files: input.files });
-      this.#touchAnchor(anchor.anchorRkey);
-      return {
-        kind: "follow_up",
-        anchorRkey: anchor.anchorRkey,
-        rkeys,
-        channelRef: anchor.channelRef,
-        threadSpaceRef,
-      };
-    }
+    const [first, ...overflow] = chunkMarkdownMessages(input.markdown);
+    if (!first) throw new Error("an update needs some text");
 
     const channel = await this.#requireChannel(input.projectChannel);
     const anchorRkey = await this.sendDirect(channel.ref, first, { files: input.files });
@@ -257,20 +277,24 @@ export class ColibriCoordinator {
       channelRef: channel.ref,
       channelName: channel.name,
       threadSpaceRef: null,
-      threadTitle: threadTitle(input.threadTitle ?? first.text),
+      threadTitle: makeThreadTitle(first.text),
       lastThreadPlacement: null,
       createdAt: at,
       updatedAt: at,
     };
     this.#store.saveAnchor(record);
 
-    const rest = await this.#sendOverflow(record, overflow);
+    const rest = await this.#sendAliased(
+      { kind: "status", record },
+      channel.ref,
+      overflow,
+      this.#own(anchorRkey),
+    );
     return {
-      kind: "anchor",
       anchorRkey,
-      rkeys: [anchorRkey, ...rest.rkeys],
+      rkeys: [anchorRkey, ...rest],
       channelRef: channel.ref,
-      threadSpaceRef: rest.threadSpaceRef,
+      channelName: channel.name,
     };
   }
 
@@ -300,7 +324,7 @@ export class ColibriCoordinator {
     const { channelRef, threadSpaceRef } = escalation;
     if (threadSpaceRef) this.#unwatchThread(threadSpaceRef);
 
-    const own = { did: this.#client.did, rkey: escalationRkey };
+    const own = this.#own(escalationRkey);
     if (options.react ?? true) this.#react({ space: channelRef, ...own });
     if (options.note) {
       const note = chunkMarkdownMessages(options.note);
@@ -308,7 +332,7 @@ export class ColibriCoordinator {
       await (
         threadSpaceRef
           ? this.#sendAll(threadSpaceRef, note)
-          : this.#sendAll(channelRef, note, { parent: own })
+          : this.#sendAll(channelRef, note, own)
       ).catch((error: unknown) => {
         this.#logger.error("couldn't post a resolution note", fields(error, { escalationRkey }));
       });
@@ -316,11 +340,168 @@ export class ColibriCoordinator {
     return true;
   }
 
+  /**
+   * Replies next to a person's message, wherever that is, or in the thread of one
+   * of the bot's own posts, which this opens if there is none yet and it may.
+   */
+  async respond(input: RespondInput): Promise<RespondResult> {
+    const destination = this.#destinationOf(input.scopeKey, input.target);
+    const { root } = destination;
+
+    const messages = chunkMarkdownMessages(input.markdown ?? "");
+    if (messages.length === 0 && input.files?.length) {
+      messages.push({ text: "", facets: [], suppressedEmbeds: [] });
+    }
+    if (messages.length === 0 && !input.resolve) {
+      throw new Error("A response needs a message or resolve: true.");
+    }
+    if (input.resolve) {
+      if (root.kind === "status") throw new Error("Only escalations can be resolved.");
+      if (root.record.kind !== "agent_escalation") {
+        throw new Error("Host prompts close automatically once answered.");
+      }
+    }
+
+    const { channelRef, parent } = await this.#placeFor(
+      destination,
+      messages[0],
+      input.openThread ?? true,
+    );
+    const rkeys = await this.#sendAliased(root, channelRef, messages, parent, input.files);
+    if (rkeys.length > 0) {
+      if (root.kind === "status") this.#touchAnchor(keyOf(root));
+      // An update that went quiet is no longer watched, but may now get an answer.
+      if (channelRef === root.record.threadSpaceRef && this.#isActive(root)) {
+        this.#watchThread(channelRef);
+      }
+    }
+
+    const resolved = input.resolve ? await this.resolveEscalation(keyOf(root)) : false;
+    return {
+      targetKind: root.kind === "escalation" ? "escalation" : "update",
+      rootRkey: keyOf(root),
+      rkeys,
+      channelRef,
+      inThread: isThreadSpace(channelRef),
+      resolved,
+    };
+  }
+
+  /** The latest responses to a scope, or to one of its escalations or updates, oldest first. */
+  listResponses(
+    scopeKey: string,
+    options: { target?: string; limit?: number } = {},
+  ): InboundResponseRecord[] {
+    const { target, limit = DEFAULT_LISTED_RESPONSES } = options;
+    const filter = { limit: Math.min(MAX_LISTED_RESPONSES, Math.max(1, limit)) };
+    if (!target) return this.#store.listResponses(scopeKey, filter);
+
+    const root = this.#rootInScope(scopeKey, target) ?? this.#aliasInScope(scopeKey, target)?.root;
+    const targetRkey = root
+      ? keyOf(root)
+      : this.#store.getResponse(scopeKey, target)?.targetRkey;
+    if (!targetRkey) throw unknownTarget(target);
+    return this.#store.listResponses(scopeKey, { ...filter, targetRkey });
+  }
+
+  /** Reacts to a response, or to one of the bot's own messages. */
+  async reactToMessage(input: ReactInput): Promise<ReactResult> {
+    const emoji = input.emoji.trim();
+    if (!emoji) throw new Error("An emoji is required.");
+
+    const { message, targetKind } = this.#reactable(input.scopeKey, input.target);
+    await this.#client.react(message, emoji);
+    return { targetKind, rkey: message.rkey };
+  }
+
+  #reactable(
+    scopeKey: string,
+    key: string,
+  ): { message: MessageAnchor; targetKind: ReactResult["targetKind"] } {
+    const response = this.#store.getResponse(scopeKey, key);
+    if (response) {
+      const { channelRef: space, authorDid: did, rkey } = response;
+      return { message: { space, did, rkey }, targetKind: "response" };
+    }
+    const alias = this.#aliasInScope(scopeKey, key)?.alias;
+    if (alias) {
+      const message = { space: alias.channelRef, ...this.#own(alias.replyRkey) };
+      return { message, targetKind: "reply" };
+    }
+    const root = this.#rootInScope(scopeKey, key);
+    if (!root) throw new Error(`No message with key "${key}" belongs to this thread.`);
+    return {
+      message: { space: root.record.channelRef, ...this.#own(keyOf(root)) },
+      targetKind: root.kind === "escalation" ? "escalation" : "update",
+    };
+  }
+
+  #destinationOf(scopeKey: string, key: string): Destination {
+    const response = this.#store.getResponse(scopeKey, key);
+    const answered = response && this.#rootInScope(scopeKey, response.targetRkey);
+    if (answered) {
+      const { channelRef, authorDid: did, rkey } = response;
+      return { root: answered, place: { channelRef, parent: { did, rkey } } };
+    }
+
+    const reply = this.#aliasInScope(scopeKey, key);
+    if (reply) {
+      const { root, alias } = reply;
+      const { channelRef, replyRkey: rkey } = alias;
+      return isThreadSpace(channelRef)
+        ? { root, place: { channelRef, parent: this.#own(rkey) } }
+        : { root, threadOn: { space: channelRef, rkey } };
+    }
+
+    const root = this.#rootInScope(scopeKey, key);
+    if (!root) throw unknownTarget(key);
+    return { root, threadOn: { space: root.record.channelRef, rkey: key } };
+  }
+
+  /** Settles where a reply goes. Opens a thread only when there is a message to put in it. */
+  async #placeFor(
+    destination: Destination,
+    message: RichMessage | undefined,
+    openThread: boolean,
+  ): Promise<ReplyPlace> {
+    if ("place" in destination) return destination.place;
+    const { root, threadOn } = destination;
+    const inline = { channelRef: threadOn.space, parent: this.#own(threadOn.rkey) };
+    const { threadSpaceRef } = root.record;
+    if (!message || !openThread) {
+      return threadSpaceRef ? { channelRef: threadSpaceRef } : inline;
+    }
+    try {
+      return { channelRef: await this.#ensureRootThread(root, threadOn, message.text) };
+    } catch (error) {
+      // The bot may lack `thread.create`. The reply matters more than where it is.
+      this.#logger.warn("couldn't open a thread for a reply, using an inline reply", fields(error));
+      return inline;
+    }
+  }
+
+  /** Finds a scope's escalation or update. Another scope's counts as unknown. */
+  #rootInScope(scopeKey: string, rkey: string): Target | null {
+    const root = this.#rootByKey(rkey);
+    return root?.record.scopeKey === scopeKey ? root : null;
+  }
+
+  #aliasInScope(scopeKey: string, rkey: string): { alias: ReplyAliasRecord; root: Target } | null {
+    const alias = this.#store.getReplyAlias(rkey);
+    const root = alias && this.#rootInScope(scopeKey, alias.targetRkey);
+    return root ? { alias, root } : null;
+  }
+
+  #own(rkey: string): MessageKey {
+    return { did: this.#client.did, rkey };
+  }
+
   async #escalate(input: EscalateInput): Promise<EscalateResult> {
+    // Checked without the mentions, which would otherwise go out on their own.
+    if (chunkMarkdownMessages(input.markdown).length === 0) {
+      throw new Error("an escalation needs some text");
+    }
     const channel = await this.#requireChannel(input.escalationsChannel);
-    const project = input.projectChannel
-      ? await this.#directory.resolveChannel(input.projectChannel)
-      : null;
     const wantsRoles = (input.mentionRoles?.length ?? 0) > 0;
     const { users, roles, warnings } = await this.#directory.resolveMentionTargets({
       users: input.mentionUsers ?? [],
@@ -328,29 +509,11 @@ export class ColibriCoordinator {
       escalationsChannelCanMentionRoles:
         wantsRoles && (await this.#canMentionRoles(channel.ref)),
     });
-    if (input.projectChannel && !project) {
-      warnings.push(`Project channel "${input.projectChannel}" doesn't exist and was not linked.`);
-    }
 
-    const header: RichPart[] = [SEVERITY_BADGES[input.severity]];
-    if (project) {
-      header.push(" in ", { kind: "channel", channel: project.skey, label: `#${project.name}` });
-    }
     const targets = [...users, ...roles];
-    if (targets.length > 0) {
-      header.push("\n", ...targets.flatMap((target, i) => (i === 0 ? [target] : [" ", target])));
-    }
-
-    const url = externalUrl(input.threadUrl);
-    const body = [
-      `**Reason**\n${input.reason}`,
-      ...(input.question ? [`**Question**\n${input.question}`] : []),
-      // The angle brackets keep the link from growing a preview.
-      ...(url ? [`[Open the agent thread](<${url}>)`] : []),
-    ].join("\n\n");
-
-    const [first, ...rest] = chunkMarkdownMessages(body, undefined, { header });
-    if (!first) throw new Error("an escalation needs a reason");
+    const header = targets.flatMap((target, i) => (i === 0 ? [target] : [" ", target]));
+    const [first, ...rest] = chunkMarkdownMessages(input.markdown, undefined, { header });
+    if (!first) throw new Error("an escalation needs some text");
     const escalationRkey = await this.sendDirect(channel.ref, first, { files: input.files });
 
     const escalation: EscalationRecord = {
@@ -358,8 +521,8 @@ export class ColibriCoordinator {
       scopeKey: input.scopeKey,
       channelRef: channel.ref,
       channelName: channel.name,
-      projectChannelRef: project?.ref ?? null,
-      projectChannelName: project?.name ?? null,
+      projectChannelRef: null,
+      projectChannelName: null,
       threadSpaceRef: null,
       lastThreadPlacement: null,
       kind: input.kind,
@@ -373,10 +536,12 @@ export class ColibriCoordinator {
     this.#store.saveEscalation(escalation);
 
     try {
-      await this.#sendAliased({ kind: "escalation", record: escalation }, channel.ref, rest, {
-        did: this.#client.did,
-        rkey: escalationRkey,
-      });
+      await this.#sendAliased(
+        { kind: "escalation", record: escalation },
+        channel.ref,
+        rest,
+        this.#own(escalationRkey),
+      );
     } catch (error) {
       // The escalation itself is out and can be answered.
       this.#logger.error("couldn't post all of an escalation", fields(error, { escalationRkey }));
@@ -395,61 +560,18 @@ export class ColibriCoordinator {
     }
   }
 
-  #followUpAnchor(input: PostStatusInput): StatusAnchorRecord | null {
-    if (input.followUpTo) {
-      const anchor = this.#store.getAnchor(input.followUpTo);
-      if (!anchor) throw new Error(`no status update with key ${input.followUpTo} is tracked`);
-      if (anchor.scopeKey !== input.scopeKey) {
-        throw new Error(`status update ${input.followUpTo} belongs to another agent's thread`);
-      }
-      return anchor;
-    }
-    return input.followUp ? this.#store.getLatestAnchorForScope(input.scopeKey) : null;
-  }
-
   /** Counts as activity, so an old update keeps accepting replies. */
   #touchAnchor(anchorRkey: string): void {
     const anchor = this.#store.getAnchor(anchorRkey);
     if (anchor) this.#store.saveAnchor({ ...anchor, updatedAt: this.#now() });
   }
 
-  /** Puts the rest of a long update into its thread, or into replies if it can't have one. */
-  async #sendOverflow(
-    anchor: StatusAnchorRecord,
-    messages: readonly RichMessage[],
-  ): Promise<{ rkeys: string[]; threadSpaceRef: string | null }> {
-    if (messages.length === 0) return { rkeys: [], threadSpaceRef: null };
-
-    let threadSpaceRef: string;
-    try {
-      threadSpaceRef = await this.#ensureAnchorThread(anchor);
-    } catch (error) {
-      this.#logger.warn("couldn't open a thread for a long update, using replies", fields(error));
-      const parent = { did: this.#client.did, rkey: anchor.anchorRkey };
-      const target: Target = { kind: "status", record: anchor };
-      return {
-        rkeys: await this.#sendAliased(target, anchor.channelRef, messages, parent),
-        threadSpaceRef: null,
-      };
-    }
-    return { rkeys: await this.#sendAll(threadSpaceRef, messages), threadSpaceRef };
-  }
-
   async #sendAll(
     channelRef: string,
     messages: readonly RichMessage[],
-    options: { parent?: { did: string; rkey: string }; files?: OutgoingFile[] } = {},
-  ): Promise<string[]> {
-    const rkeys: string[] = [];
-    for (const [index, message] of messages.entries()) {
-      rkeys.push(
-        await this.sendDirect(channelRef, message, {
-          parent: options.parent,
-          ...(index === 0 ? { files: options.files } : {}),
-        }),
-      );
-    }
-    return rkeys;
+    parent?: MessageKey,
+  ): Promise<void> {
+    for (const message of messages) await this.sendDirect(channelRef, message, { parent });
   }
 
   /** Sends replies that stand in for `target`, so that answers to them reach it. */
@@ -457,11 +579,15 @@ export class ColibriCoordinator {
     target: Target,
     channelRef: string,
     messages: readonly RichMessage[],
-    parent: { did: string; rkey: string },
+    parent?: MessageKey,
+    files?: OutgoingFile[],
   ): Promise<string[]> {
     const rkeys: string[] = [];
-    for (const message of messages) {
-      const replyRkey = await this.sendDirect(channelRef, message, { parent });
+    for (const [index, message] of messages.entries()) {
+      const replyRkey = await this.sendDirect(channelRef, message, {
+        parent,
+        ...(index === 0 ? { files } : {}),
+      });
       this.#store.saveReplyAlias({
         replyRkey,
         targetKind: target.kind === "escalation" ? "escalation" : "anchor",
@@ -482,48 +608,62 @@ export class ColibriCoordinator {
 
   // Threads --------------------------------------------------------------------
 
-  /** Returns the update's thread, opening one if needed. Concurrent calls share one thread. */
-  #ensureAnchorThread(anchor: StatusAnchorRecord, title?: string): Promise<string> {
-    const { anchorRkey } = anchor;
-    const pending = this.#creatingThreads.get(anchorRkey);
+  /** Returns the root's thread, opening one if needed. Concurrent calls share one thread. */
+  #ensureRootThread(
+    root: Target,
+    anchor: { space: string; rkey: string },
+    fallbackTitle: string,
+  ): Promise<string> {
+    const key = keyOf(root);
+    const pending = this.#creatingThreads.get(key);
     if (pending) return pending;
 
-    const ensured = this.#openAnchorThread(anchorRkey, title).finally(() =>
-      this.#creatingThreads.delete(anchorRkey),
+    const ensured = this.#openRootThread(key, anchor, fallbackTitle).finally(() =>
+      this.#creatingThreads.delete(key),
     );
-    this.#creatingThreads.set(anchorRkey, ensured);
+    this.#creatingThreads.set(key, ensured);
     return ensured;
   }
 
-  async #openAnchorThread(anchorRkey: string, title: string | undefined): Promise<string> {
-    const anchor = this.#store.getAnchor(anchorRkey);
-    if (!anchor) throw new Error(`no status update with key ${anchorRkey} is tracked`);
-    if (anchor.threadSpaceRef) {
-      this.#watchThread(anchor.threadSpaceRef);
-      return anchor.threadSpaceRef;
+  async #openRootThread(
+    key: string,
+    anchor: { space: string; rkey: string },
+    fallbackTitle: string,
+  ): Promise<string> {
+    const root = this.#rootByKey(key);
+    if (!root) throw unknownTarget(key);
+    const { channelRef, threadSpaceRef } = root.record;
+    if (threadSpaceRef !== null) {
+      if (this.#isActive(root)) this.#watchThread(threadSpaceRef);
+      return threadSpaceRef;
     }
 
     // Someone may have opened a thread that no live event told us about.
-    const listed = await this.#client.listThreads(anchor.channelRef);
+    const listed = await this.#client.listThreads(channelRef);
     const existing = listed.find((thread) => {
       const target = this.#targetOfThread(thread);
-      return target?.kind === "status" && keyOf(target) === anchorRkey;
+      return target?.kind === root.kind && keyOf(target) === key;
     });
     if (existing) {
-      // Replies are delivered on the side: a host that answers one with a
-      // follow-up would otherwise wait for this very call.
+      // Delivered on the side: a host that answers one of the messages with a
+      // reply of its own would otherwise wait for this very call.
       this.#background("deliver a thread's messages", this.#adoptThread(existing));
       return existing.space;
     }
 
+    const title =
+      root.kind === "status"
+        ? (root.record.threadTitle ?? fallbackTitle)
+        : fallbackTitle.trim() || DEFAULT_ESCALATION_THREAD_TITLE;
     const created = await this.#client.createThread({
       spaceDid: this.#directory.spaceDid,
-      channelRef: anchor.channelRef,
-      name: threadTitle(title ?? anchor.threadTitle ?? DEFAULT_THREAD_TITLE),
-      anchor: { space: anchor.channelRef, did: this.#client.did, rkey: anchorRkey },
+      channelRef: anchor.space,
+      name: makeThreadTitle(title),
+      anchor: { space: anchor.space, ...this.#own(anchor.rkey) },
     });
     this.#bindThread(created);
-    return this.#store.getAnchor(anchorRkey)?.threadSpaceRef ?? created.space;
+    // A thread that someone opened in the meantime wins, because that one is watched.
+    return this.#rootByKey(key)?.record.threadSpaceRef ?? created.space;
   }
 
   /** Binds a thread, and delivers what people already wrote in it. */
@@ -567,7 +707,10 @@ export class ColibriCoordinator {
 
   /** Finds what one of the bot's messages is, or stands in for. */
   #targetByKey(messageRkey: string): Target | null {
-    const rkey = this.#store.getReplyAlias(messageRkey)?.targetRkey ?? messageRkey;
+    return this.#rootByKey(this.#store.getReplyAlias(messageRkey)?.targetRkey ?? messageRkey);
+  }
+
+  #rootByKey(rkey: string): Target | null {
     const escalation = this.#store.getEscalation(rkey);
     if (escalation) return { kind: "escalation", record: escalation };
     const anchor = this.#store.getAnchor(rkey);
@@ -817,12 +960,23 @@ export class ColibriCoordinator {
     if (!this.#store.claimReply(replyKey)) return "duplicate";
     this.#unsettled.set(replyKey, { message, failed: false });
 
+    let response: InboundResponseRecord | null = null;
     let rejected = false;
     try {
-      const match = { ...found, displayLocation: displayLocation(found) };
+      if (isForAgent(found)) {
+        response = this.#responseTo(found, message);
+        // An agent in the middle of a turn can use the response before the host call returns.
+        this.#storeResponse(response);
+      }
+      const match = {
+        ...found,
+        displayLocation: displayLocation(found),
+        ...(response ? { responseId: response.responseId } : {}),
+      };
       const result = await this.#onInboundReply(match, message);
       if (result?.outcome === "validation_error") {
         rejected = true;
+        if (response) this.#discardResponse(response);
         await this.#sendAliased(
           targetOf(found),
           message.channelRef,
@@ -831,12 +985,14 @@ export class ColibriCoordinator {
         );
       }
     } catch (error) {
+      if (response && !rejected) this.#discardResponse(response);
       this.#store.releaseReplyClaim(replyKey);
       this.#keepForRetry(replyKey, message);
       this.#logger.error("couldn't deliver a reply", fields(error, { replyKey }));
       return "failed";
     }
 
+    if (response && !rejected) this.#countAsActivity(response);
     this.#store.markReplyDelivered(replyKey);
     this.#unsettled.delete(replyKey);
     if (isThreadSpace(message.channelRef)) {
@@ -847,6 +1003,75 @@ export class ColibriCoordinator {
     return "delivered";
   }
 
+  #responseTo(found: UnlocatedMatch, message: IncomingMessage): InboundResponseRecord {
+    const root = targetOf(found);
+    const { scopeKey, channelName } = root.record;
+    return {
+      responseId: this.#responseIdFor(scopeKey, message),
+      uri: replyKeyOf(message),
+      rkey: message.rkey,
+      scopeKey,
+      channelRef: message.channelRef,
+      channelName,
+      inThread: isThreadSpace(message.channelRef),
+      authorDid: message.authorDid,
+      authorHandle: message.authorHandle,
+      text: message.text,
+      createdAt: message.createdAt,
+      receivedAt: this.#now(),
+      targetKind: root.kind === "escalation" ? "escalation" : "update",
+      targetRkey: keyOf(root),
+      parentRkey: message.parentRkey,
+      attachmentCount: message.attachmentCount,
+    };
+  }
+
+  /** Record keys are only unique per author, so one that is taken gets a suffix. */
+  #responseIdFor(scopeKey: string, message: IncomingMessage): string {
+    const uri = replyKeyOf(message);
+    const known = this.#store.getResponse(scopeKey, uri);
+    if (known?.uri === uri) return known.responseId;
+
+    const { rkey } = message;
+    let taken = [...this.#unsettled].some(
+      ([key, other]) => key !== uri && other.message.rkey === rkey,
+    );
+    try {
+      taken ||= this.#store.getResponse(scopeKey, rkey) !== null;
+    } catch {
+      taken = true; // Several responses share the key already.
+    }
+    return taken ? `${rkey}-${createHash("sha256").update(uri).digest("hex").slice(0, 4)}` : rkey;
+  }
+
+  /** The agent should get a reply even when it can't be stored. */
+  #storeResponse(response: InboundResponseRecord): void {
+    try {
+      this.#store.saveResponse(response);
+    } catch (error) {
+      this.#logger.error("couldn't store a response", fields(error, { uri: response.uri }));
+    }
+  }
+
+  /** Takes back a response that the host failed to deliver or rejected. */
+  #discardResponse(response: InboundResponseRecord): void {
+    try {
+      this.#store.deleteResponse(response.uri);
+    } catch (error) {
+      this.#logger.error("couldn't remove a response", fields(error, { uri: response.uri }));
+    }
+  }
+
+  /** The agent has the reply by now, so a failure here must not deliver it again. */
+  #countAsActivity(response: InboundResponseRecord): void {
+    if (response.targetKind !== "update") return;
+    try {
+      this.#touchAnchor(response.targetRkey);
+    } catch (error) {
+      this.#logger.error("couldn't update an anchor", fields(error, { uri: response.uri }));
+    }
+  }
+
   #keepForRetry(replyKey: string, message: IncomingMessage): void {
     this.#unsettled.set(replyKey, { message, failed: true });
     this.#onDeliveryFailed();
@@ -854,13 +1079,22 @@ export class ColibriCoordinator {
 
   /** Finds what a message answers. Open escalations come before status updates. */
   #match(message: IncomingMessage): UnlocatedMatch | null {
-    const { channelRef, parentRkey } = message;
-    const parentKey = message.parentAuthorDid === this.#client.did ? parentRkey : null;
+    const { channelRef, parentRkey, parentAuthorDid } = message;
+    const toBot = parentAuthorDid === this.#client.did;
+    const parentKey = toBot ? parentRkey : null;
     const alias = parentKey ? this.#store.getReplyAlias(parentKey) : null;
     const aliased = (kind: ReplyAliasRecord["targetKind"]) =>
       alias?.targetKind === kind ? alias.targetRkey : null;
 
-    const escalationKey = aliased("escalation");
+    // A reply to an earlier response continues the same conversation.
+    const answered =
+      parentRkey && parentAuthorDid && !toBot
+        ? this.#store.findResponseByMessage(channelRef, parentAuthorDid, parentRkey)
+        : null;
+    const continued = (kind: InboundResponseRecord["targetKind"]) =>
+      answered?.targetKind === kind ? answered.targetRkey : null;
+
+    const escalationKey = aliased("escalation") ?? continued("escalation");
     const escalations: [MatchVia, EscalationRecord | null][] = [
       ["thread", this.#store.findEscalationByThread(channelRef)],
       ["direct_reply", parentKey ? this.#store.getEscalation(parentKey) : null],
@@ -870,7 +1104,7 @@ export class ColibriCoordinator {
       if (escalation?.status === "open") return { kind: "escalation", escalation, via };
     }
 
-    const anchorKey = aliased("anchor");
+    const anchorKey = aliased("anchor") ?? continued("update");
     const anchors: [MatchVia, StatusAnchorRecord | null][] = [
       ["thread", this.#store.findAnchorByThread(channelRef)],
       ["direct_reply", parentKey ? this.#store.getAnchor(parentKey) : null],
@@ -883,7 +1117,7 @@ export class ColibriCoordinator {
   }
 
   /** Reactions are a courtesy. They neither delay nor fail what they acknowledge. */
-  #react(target: { space: string; did: string; rkey: string }): void {
+  #react(target: MessageAnchor): void {
     this.#background("add a reaction", this.#client.react(target, DONE_EMOJI));
   }
 
@@ -908,14 +1142,21 @@ const targetOf = (match: UnlocatedMatch): Target =>
     ? { kind: "escalation", record: match.escalation }
     : { kind: "status", record: match.anchor };
 
+const makeThreadTitle = (text: string): string => {
+  const firstLine = text.trim().split("\n")[0]?.trim();
+  return truncateUtf8(firstLine || DEFAULT_THREAD_TITLE, MAX_THREAD_TITLE_BYTES).trim();
+};
+
 /** Channel name only: omits thread titles so auto-titled Colibri threads don't bloat prompts. */
 const displayLocation = (match: UnlocatedMatch): string =>
   `#${match.kind === "escalation" ? match.escalation.channelName : match.anchor.channelName}`;
 
-const threadTitle = (text: string): string => {
-  const firstLine = text.trim().split("\n")[0]?.trim();
-  return truncateUtf8(firstLine || DEFAULT_THREAD_TITLE, MAX_THREAD_TITLE_BYTES).trim();
-};
+/** Whether a reply is for the agent to read, rather than an answer to a host's prompt. */
+const isForAgent = (match: UnlocatedMatch): boolean =>
+  match.kind === "status" || match.escalation.kind === "agent_escalation";
+
+const unknownTarget = (key: string): Error =>
+  new Error(`No response, escalation, or update with key "${key}" belongs to this thread.`);
 
 const fields = (error: unknown, more: Record<string, unknown> = {}): Record<string, unknown> => ({
   ...more,

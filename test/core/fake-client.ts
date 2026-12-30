@@ -61,7 +61,7 @@ export class FakeColibri implements ColibriClientLike {
   readonly did = BOT;
 
   channels: ChannelInfo[] = [channel("project", "proj-foo"), channel("escalations", "escalations")];
-  members: MemberInfo[] = [];
+  members: MemberInfo[] = [member(ALICE, "alice.test")];
   roles: RoleInfo[] = [];
   threads: ThreadInfo[] = [];
   /** Threads `listThreadsInSpace` leaves out while reporting an incomplete list. */
@@ -76,8 +76,6 @@ export class FakeColibri implements ColibriClientLike {
   readonly pageCursors: (string | undefined)[] = [];
   /** Throws from the named method when set. */
   failures: Partial<Record<keyof ColibriClientLike, Error>> = {};
-  /** Awaited inside `createThread`, to hold it open. */
-  threadGate: Promise<void> = Promise.resolve();
 
   readonly #messages = new Map<string, IncomingMessage[]>();
   readonly #blobs = new Map<string, Uint8Array>();
@@ -259,7 +257,6 @@ export class FakeColibri implements ColibriClientLike {
     anchor: MessageAnchor;
   }): Promise<ThreadInfo> {
     this.calls.createThread++;
-    await this.threadGate;
     this.#maybeFail("createThread");
     if (input.name === "" || bytes(input.name) > 128) throw new Error("InvalidRequest: name");
     return this.openThread(input.channelRef, input.anchor.rkey, input.name);

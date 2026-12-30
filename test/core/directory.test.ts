@@ -105,6 +105,7 @@ describe("isAuthorizedResponder", () => {
   });
 
   it("doesn't let unknown accounts trigger more than one reload per cooldown", async () => {
+    client.members = [];
     client.roles = [{ rkey: "ops", name: "Ops" }];
     // A shorter cooldown than 60 seconds isn't honored.
     const dir = directory({ allowedResponderRoles: ["ops"], refreshCooldownMs: 1 });

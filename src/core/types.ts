@@ -27,7 +27,7 @@ export const StatusAnchorRecordSchema = z.strictObject({
   channelRef: SpaceRefSchema,
   channelName: z.string(),
   threadSpaceRef: SpaceRefSchema.nullable(),
-  /** Before a thread exists, the title a follow-up thread will be created with. */
+  /** Name of the bound thread, or the one to give a thread that the bot opens. */
   threadTitle: z.string().nullable(),
   lastThreadPlacement: z.string().nullable(),
   createdAt: TimestampSchema,
@@ -74,11 +74,42 @@ export const ReplyAliasRecordSchema = z.strictObject({
 });
 export type ReplyAliasRecord = z.infer<typeof ReplyAliasRecordSchema>;
 
+/** A reply from an allowed responder that was delivered to an agent. */
+export const InboundResponseRecordSchema = z.strictObject({
+  /** The message's record key, with a suffix if another author's message in the scope has it. */
+  responseId: z.string().min(1),
+  uri: z.string().min(1),
+  rkey: RecordKeySchema,
+  scopeKey: z.string().min(1),
+  /** The channel or thread the message is in. */
+  channelRef: SpaceRefSchema,
+  channelName: z.string(),
+  inThread: z.boolean(),
+  authorDid: DidSchema,
+  authorHandle: z.string(),
+  text: z.string(),
+  createdAt: z.string(),
+  receivedAt: TimestampSchema,
+  targetKind: z.enum(["escalation", "update"]),
+  /** The escalation or update it answers, however indirectly. */
+  targetRkey: RecordKeySchema,
+  parentRkey: RecordKeySchema.nullable(),
+  attachmentCount: z.number().int().nonnegative(),
+});
+export type InboundResponseRecord = z.infer<typeof InboundResponseRecordSchema>;
+
 export type MatchVia = "direct_reply" | "thread" | "alias_reply";
 
+interface MatchDetails {
+  via: MatchVia;
+  displayLocation: string;
+  /** Set on replies meant for the agent, not on answers to host prompts. */
+  responseId?: string;
+}
+
 export type InboundMatch =
-  | { kind: "escalation"; escalation: EscalationRecord; via: MatchVia; displayLocation: string }
-  | { kind: "status"; anchor: StatusAnchorRecord; via: MatchVia; displayLocation: string };
+  | ({ kind: "escalation"; escalation: EscalationRecord } & MatchDetails)
+  | ({ kind: "status"; anchor: StatusAnchorRecord } & MatchDetails);
 
 export interface CoreLogger {
   debug(message: string, fields?: Record<string, unknown>): void;
@@ -122,6 +153,24 @@ export interface CoordinatorStore {
   saveReplyAlias(alias: ReplyAliasRecord): void;
   getReplyAlias(replyRkey: string): ReplyAliasRecord | null;
 
+  /** Stores a response, replacing the one with the same `uri`. */
+  saveResponse(response: InboundResponseRecord): void;
+  /** Removes a response. Does nothing when no response has the `uri`. */
+  deleteResponse(uri: string): void;
+  /**
+   * Finds a scope's response by response ID, then URI, then record key. Throws
+   * when a record key belongs to several responses.
+   */
+  getResponse(scopeKey: string, id: string): InboundResponseRecord | null;
+  /** Finds the response a message was stored as, in any scope. */
+  findResponseByMessage(
+    channelRef: string,
+    authorDid: string,
+    rkey: string,
+  ): InboundResponseRecord | null;
+  /** The latest `limit` responses of a scope, oldest first. */
+  listResponses(scopeKey: string, options?: ListResponsesFilter): InboundResponseRecord[];
+
   /**
    * Atomically claims a reply. Returns `false` when it is already claimed or
    * delivered. A persistent store must drop claims that were never marked
@@ -134,6 +183,11 @@ export interface CoordinatorStore {
   releaseReplyClaim(replyKey: string): void;
 }
 
+export interface ListResponsesFilter {
+  targetRkey?: string;
+  limit?: number;
+}
+
 export interface ThreadBinding {
   space: string;
   title: string;
@@ -142,11 +196,16 @@ export interface ThreadBinding {
 const newestFirst = (a: StatusAnchorRecord, b: StatusAnchorRecord): number =>
   b.createdAt - a.createdAt || (a.anchorRkey < b.anchorRkey ? 1 : -1);
 
+const oldestFirst = (a: InboundResponseRecord, b: InboundResponseRecord): number =>
+  a.receivedAt - b.receivedAt || (a.rkey < b.rkey ? -1 : a.rkey > b.rkey ? 1 : 0);
+
 /** Reference store, also used by sessions that must not persist anything. */
 export class InMemoryCoordinatorStore implements CoordinatorStore {
   readonly #anchors = new Map<string, StatusAnchorRecord>();
   readonly #escalations = new Map<string, EscalationRecord>();
   readonly #aliases = new Map<string, ReplyAliasRecord>();
+  /** By URI. */
+  readonly #responses = new Map<string, InboundResponseRecord>();
   readonly #replies = new Map<string, "claimed" | "delivered">();
 
   saveAnchor(anchor: StatusAnchorRecord): void {
@@ -234,6 +293,53 @@ export class InMemoryCoordinatorStore implements CoordinatorStore {
 
   getReplyAlias(replyRkey: string): ReplyAliasRecord | null {
     return copy(this.#aliases.get(replyRkey));
+  }
+
+  saveResponse(response: InboundResponseRecord): void {
+    this.#responses.set(response.uri, InboundResponseRecordSchema.parse(response));
+  }
+
+  deleteResponse(uri: string): void {
+    this.#responses.delete(uri);
+  }
+
+  getResponse(scopeKey: string, id: string): InboundResponseRecord | null {
+    const inScope = [...this.#responses.values()].filter((entry) => entry.scopeKey === scopeKey);
+    const exact =
+      inScope.find((entry) => entry.responseId === id) ?? inScope.find((entry) => entry.uri === id);
+    if (exact) return copy(exact);
+
+    const sharing = inScope.filter((entry) => entry.rkey === id);
+    if (sharing.length > 1) {
+      throw new Error(
+        `Multiple responses share key "${id}"; use the full response ID from kinglet_list_responses.`,
+      );
+    }
+    return copy(sharing[0]);
+  }
+
+  findResponseByMessage(
+    channelRef: string,
+    authorDid: string,
+    rkey: string,
+  ): InboundResponseRecord | null {
+    return copy(
+      find(
+        this.#responses,
+        (entry) =>
+          entry.rkey === rkey && entry.authorDid === authorDid && entry.channelRef === channelRef,
+      ),
+    );
+  }
+
+  listResponses(scopeKey: string, options: ListResponsesFilter = {}): InboundResponseRecord[] {
+    const { targetRkey, limit } = options;
+    const found = [...this.#responses.values()]
+      .filter((entry) => entry.scopeKey === scopeKey)
+      .filter((entry) => targetRkey === undefined || entry.targetRkey === targetRkey)
+      .sort(oldestFirst);
+    const latest = limit === undefined ? found : found.slice(Math.max(0, found.length - limit));
+    return latest.map((entry) => structuredClone(entry));
   }
 
   claimReply(replyKey: string): boolean {

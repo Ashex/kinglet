@@ -1,4 +1,4 @@
-import { slugifyProjectChannel } from "../core/index.js";
+import type { ProjectChannelEntry } from "../core/index.js";
 import type { BbSettings } from "./settings.js";
 import type { ProjectBinding } from "./storage.js";
 
@@ -8,17 +8,29 @@ export interface ProjectRef {
   name: string | null;
 }
 
-export interface ProjectTarget {
-  /** Channel name or reference. */
-  channel: string;
+export type ChannelSource = "setting" | "binding" | "global" | "none";
+
+/** Whom escalations tag. */
+export interface EscalationTags {
   escalationUsers: string[];
   escalationRoles: string[];
-  source: "setting" | "binding" | "list" | "default";
+}
+
+export interface ProjectTarget extends EscalationTags {
+  /** Channel name or reference. Null when nobody chose one. */
+  updateChannel: string | null;
+  updateSource: ChannelSource;
+  /** Channel name or reference. Null when nobody chose one. */
+  escalateChannel: string | null;
+  escalateSource: ChannelSource;
 }
 
 export type ProjectBindings = ReadonlyMap<string, ProjectBinding>;
 
-function settingFor({ id, name }: ProjectRef, { projectChannelMap }: BbSettings) {
+function settingFor(
+  { id, name }: ProjectRef,
+  { projectChannelMap }: BbSettings,
+): ProjectChannelEntry | undefined {
   const byId = projectChannelMap.get(id);
   if (byId) return byId;
   if (name === null) return undefined;
@@ -31,36 +43,42 @@ function settingFor({ id, name }: ProjectRef, { projectChannelMap }: BbSettings)
   return undefined;
 }
 
-function matchListChannel(name: string | null, channels: readonly string[]): string | undefined {
-  if (name === null || channels.length === 0) return undefined;
-  const candidates = new Set([
-    name.trim().toLowerCase(),
-    slugifyProjectChannel(name, "").toLowerCase(),
-    slugifyProjectChannel(name).toLowerCase(),
-  ]);
-  for (const channel of channels) {
-    if (channel.startsWith("at:")) continue;
-    const clean = channel.replace(/^#/, "").toLowerCase();
-    if (candidates.has(clean)) return channel;
-    if (clean.startsWith("proj-") && candidates.has(clean.slice("proj-".length))) return channel;
-  }
-  return undefined;
-}
-
-/** Whether someone explicitly chose or matched a channel for this project. */
+/** Whether someone explicitly set something up for this project. */
 export const isBound = (
   project: ProjectRef,
   settings: BbSettings,
   bindings: ProjectBindings,
-): boolean =>
-  settingFor(project, settings) !== undefined ||
-  bindings.has(project.id) ||
-  matchListChannel(project.name, settings.projectChannels) !== undefined;
+): boolean => settingFor(project, settings) !== undefined || bindings.has(project.id);
+
+/** The tags for projects without their own: the default ones, else whoever may answer. */
+export const globalTags = (settings: BbSettings): EscalationTags =>
+  nonEmptyTags({
+    escalationUsers: settings.defaultEscalationUsers,
+    escalationRoles: settings.defaultEscalationRoles,
+  }) ?? {
+    escalationUsers: settings.allowedResponders,
+    escalationRoles: settings.allowedResponderRoles,
+  };
+
+/** The tags of a `projectChannelMap` entry. An empty list counts, and tags nobody. */
+export const entryTags = (entry: ProjectChannelEntry | undefined): EscalationTags | undefined =>
+  entry?.escalationUsers || entry?.escalationRoles
+    ? {
+        escalationUsers: entry.escalationUsers ?? [],
+        escalationRoles: entry.escalationRoles ?? [],
+      }
+    : undefined;
+
+/** Users and roles belong together: tags that name only one of them have none of the other. */
+const nonEmptyTags = (tags: EscalationTags | undefined): EscalationTags | undefined =>
+  tags && tags.escalationUsers.length + tags.escalationRoles.length > 0
+    ? { escalationUsers: tags.escalationUsers, escalationRoles: tags.escalationRoles }
+    : undefined;
 
 /**
- * Where a project posts and whom it tags. Explicit `projectChannelMap` entries win
- * over `bb kinglet bind-project`, which wins over matching (or fallback) bare channels
- * in `projectChannels`, which wins over `#proj-<name>`.
+ * Where a project posts and escalates, and whom it tags. Each of these comes from
+ * its `projectChannelMap` entry, else from `bb kinglet bind-project`, else from the
+ * global settings. A channel is never guessed from the project's name.
  */
 export function resolveProjectTarget(
   project: ProjectRef,
@@ -69,28 +87,31 @@ export function resolveProjectTarget(
 ): ProjectTarget {
   const setting = settingFor(project, settings);
   const binding = bindings.get(project.id);
-  const people = {
-    escalationUsers:
-      setting?.escalationUsers ??
-      nonEmpty(binding?.escalationUsers) ??
-      settings.defaultEscalationUsers,
-    escalationRoles:
-      setting?.escalationRoles ??
-      nonEmpty(binding?.escalationRoles) ??
-      settings.defaultEscalationRoles,
+  const [updateChannel, updateSource] = firstChannel(
+    setting?.updateChannel,
+    binding?.channelRef,
+    settings.updatesChannel,
+  );
+  const [escalateChannel, escalateSource] = firstChannel(
+    setting?.escalateChannel,
+    binding?.escalateChannelRef,
+    settings.escalationsChannel,
+  );
+  return {
+    updateChannel,
+    updateSource,
+    escalateChannel,
+    escalateSource,
+    ...(entryTags(setting) ?? nonEmptyTags(binding) ?? globalTags(settings)),
   };
-
-  if (setting) return { channel: setting.channel.trim(), ...people, source: "setting" };
-  if (binding) return { channel: binding.channelRef, ...people, source: "binding" };
-
-  const listed = matchListChannel(project.name, settings.projectChannels) ?? settings.projectChannels[0];
-  if (listed) return { channel: listed, ...people, source: "list" };
-
-  if (project.name === null) {
-    throw new Error(`couldn't look up project ${project.id}, so its channel is unknown`);
-  }
-  return { channel: slugifyProjectChannel(project.name), ...people, source: "default" };
 }
 
-const nonEmpty = (list: string[] | undefined): string[] | undefined =>
-  list && list.length > 0 ? list : undefined;
+function firstChannel(
+  setting: string | undefined,
+  binding: string | null | undefined,
+  global: string,
+): [string | null, ChannelSource] {
+  if (setting) return [setting, "setting"];
+  if (binding) return [binding, "binding"];
+  return global ? [global, "global"] : [null, "none"];
+}

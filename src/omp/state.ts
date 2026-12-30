@@ -4,6 +4,8 @@ import {
   type EscalationRecord,
   EscalationRecordSchema,
   InMemoryCoordinatorStore,
+  type InboundResponseRecord,
+  InboundResponseRecordSchema,
   type ReplyAliasRecord,
   ReplyAliasRecordSchema,
   type StatusAnchorRecord,
@@ -18,6 +20,8 @@ interface StateFile {
   anchors: StatusAnchorRecord[];
   escalations: EscalationRecord[];
   reply_aliases: ReplyAliasRecord[];
+  /** Missing in files from older versions. */
+  inbound_responses: InboundResponseRecord[];
   processed_replies: { reply_key: string; status: ReplyStatus }[];
 }
 
@@ -29,6 +33,8 @@ export class FileCoordinatorStore extends InMemoryCoordinatorStore implements Co
   readonly #anchorKeys = new Set<string>();
   readonly #escalationKeys = new Set<string>();
   readonly #aliasKeys = new Set<string>();
+  /** By URI. */
+  readonly #responses = new Map<string, InboundResponseRecord>();
   readonly #replies = new Map<string, ReplyStatus>();
   #file: string;
   #writable = false;
@@ -40,7 +46,7 @@ export class FileCoordinatorStore extends InMemoryCoordinatorStore implements Co
     this.#writable = true;
   }
 
-  // The base class routes its own updates through the two `save` methods.
+  // The base class routes its own updates through `saveAnchor` and `saveEscalation`.
   override saveAnchor(anchor: StatusAnchorRecord): void {
     super.saveAnchor(anchor);
     this.#anchorKeys.add(anchor.anchorRkey);
@@ -57,6 +63,17 @@ export class FileCoordinatorStore extends InMemoryCoordinatorStore implements Co
     super.saveReplyAlias(alias);
     this.#aliasKeys.add(alias.replyRkey);
     this.#write();
+  }
+
+  override saveResponse(response: InboundResponseRecord): void {
+    super.saveResponse(response);
+    this.#responses.set(response.uri, { ...response });
+    this.#write();
+  }
+
+  override deleteResponse(uri: string): void {
+    super.deleteResponse(uri);
+    if (this.#responses.delete(uri)) this.#write();
   }
 
   override claimReply(replyKey: string): boolean {
@@ -113,6 +130,9 @@ export class FileCoordinatorStore extends InMemoryCoordinatorStore implements Co
     for (const alias of parsed(state.reply_aliases, ReplyAliasRecordSchema)) {
       this.saveReplyAlias(alias);
     }
+    for (const response of parsed(state.inbound_responses, InboundResponseRecordSchema)) {
+      this.saveResponse(response);
+    }
     for (const reply of list(state.processed_replies)) {
       // A claim without a delivery is from a crash. Forgetting it delivers the reply again.
       if (isRecord(reply) && typeof reply.reply_key === "string" && reply.status === "delivered") {
@@ -127,6 +147,7 @@ export class FileCoordinatorStore extends InMemoryCoordinatorStore implements Co
       anchors: records(this.#anchorKeys, (key) => this.getAnchor(key)),
       escalations: records(this.#escalationKeys, (key) => this.getEscalation(key)),
       reply_aliases: records(this.#aliasKeys, (key) => this.getReplyAlias(key)),
+      inbound_responses: [...this.#responses.values()],
       processed_replies: [...this.#replies].map(([reply_key, status]) => ({ reply_key, status })),
     };
     writePrivateFile(this.#file, JSON.stringify(state));

@@ -2,6 +2,7 @@ import type { ColibriClient, MessageView } from "@colibri-social/sdk";
 import { Outbox } from "@colibri-social/sdk/outbox";
 import { describe, expect, it, vi } from "vitest";
 import {
+  type EscalationRecord,
   type InboundMatch,
   type StatusAnchorRecord,
   adaptColibriClient,
@@ -359,7 +360,20 @@ describe("formatInboundPrompt", () => {
 
   it("says who replied, where, and to what", () => {
     expect(formatInboundPrompt(match("#proj-foo"), toIncomingMessage(view()))).toBe(
-      "[Colibri reply from @alice.test in #proj-foo] Re: status update 3kanchor\n\nhi",
+      "[Colibri reply 3kmsg from @alice.test in #proj-foo] Re: update 3kanchor\n\nhi",
+    );
+  });
+
+  it("names the response ID an agent has to use, and the escalation", () => {
+    const answer: InboundMatch = {
+      kind: "escalation",
+      escalation: { escalationRkey: "3kesc" } as EscalationRecord,
+      via: "direct_reply",
+      displayLocation: "#escalations",
+      responseId: "3kmsg-ab12",
+    };
+    expect(formatInboundPrompt(answer, toIncomingMessage(view()))).toBe(
+      "[Colibri reply 3kmsg-ab12 from @alice.test in #escalations] Re: escalation 3kesc\n\nhi",
     );
   });
 

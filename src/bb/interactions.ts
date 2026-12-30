@@ -121,20 +121,23 @@ export class InteractionBridge implements InboundHandler {
   async #escalate(thread: Thread, interactionId: string): Promise<void> {
     const interaction = await this.#pending(thread.id, interactionId);
     if (!interaction || this.#disposed) return;
-    const { coordinator } = this.#runtime.requireConnection();
 
     const target = await this.#runtime.projectTarget(thread.projectId);
+    if (!target.escalateChannel) {
+      this.#runtime.logger.warn("didn't escalate a prompt, because its project has no channel for it", {
+        interactionId,
+        projectId: thread.projectId,
+      });
+      return;
+    }
     const title = thread.title ?? thread.titleFallback;
-    const { escalation, warnings } = await coordinator.escalate({
+    const { escalation, warnings } = await this.#runtime.requireConnection().coordinator.escalate({
       scopeKey: thread.id,
       interactionId,
-      escalationsChannel: this.#runtime.settings.escalationsChannel,
-      severity: "warning",
+      escalationsChannel: target.escalateChannel,
       mentionUsers: target.escalationUsers,
       mentionRoles: target.escalationRoles,
-      threadUrl: this.#runtime.threadUrl(thread.id),
       metadata: { projectId: thread.projectId },
-      ...(await this.#projectChannel(target.channel)),
       ...describe(interaction, title, this.#runtime.settings.allowSessionApproval),
     });
     if (warnings.length > 0) {
@@ -142,19 +145,6 @@ export class InteractionBridge implements InboundHandler {
     }
     // It may have been answered while the escalation was on its way out.
     await this.#syncEscalation(escalation);
-  }
-
-  /** The link to the project channel is optional, so a missing one doesn't stop an escalation. */
-  async #projectChannel(channel: string): Promise<Pick<EscalateInput, "projectChannel">> {
-    try {
-      return { projectChannel: (await this.#runtime.ensureChannel(channel)).ref };
-    } catch (error) {
-      this.#runtime.logger.debug("escalating without a project channel", {
-        channel,
-        error: errorMessage(error),
-      });
-      return {};
-    }
   }
 
   // Answers given in BB ------------------------------------------------------------
@@ -414,7 +404,7 @@ function describe(
   interaction: Interaction,
   threadTitle: string | null,
   allowSession: boolean,
-): Pick<EscalateInput, "kind" | "reason" | "question"> {
+): Pick<EscalateInput, "kind" | "markdown"> {
   const { payload, origin } = interaction;
   const agent = threadTitle
     ? `The agent in "${shown(threadTitle, MAX_TITLE_BYTES)}"`
@@ -425,22 +415,28 @@ function describe(
     if (decisions.length > 0) {
       return {
         kind: "bb_approval",
-        reason: `${agent} needs approval.\n\n${describeSubject(payload)}`,
-        question: approvalInstructions(decisions),
+        markdown: [
+          `${agent} needs approval.`,
+          describeSubject(payload),
+          approvalInstructions(decisions),
+        ].join("\n\n"),
       };
     }
   }
   if (origin?.kind !== "plugin" && isQuestion(payload)) {
     return {
       kind: "bb_user_question",
-      reason: `${agent} has ${payload.questions.length === 1 ? "a question" : "questions"}.`,
-      question: `${renderQuestions(payload.questions)}\n\n${questionInstructions(payload.questions)}`,
+      markdown: [
+        `${agent} has ${payload.questions.length === 1 ? "a question" : "questions"}.`,
+        renderQuestions(payload.questions),
+        questionInstructions(payload.questions),
+      ].join("\n\n"),
     };
   }
   // Forms can ask for secrets, so nothing from them is repeated, not even the title.
   return {
     kind: "bb_ui_only",
-    reason: `${agent} is waiting for a form to be completed. Open the thread in BB to complete it. It can't be answered from Colibri.`,
+    markdown: `${agent} is waiting for a form to be completed. Open the thread in BB to complete it. It can't be answered from Colibri.`,
   };
 }
 

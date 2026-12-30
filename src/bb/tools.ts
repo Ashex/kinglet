@@ -5,21 +5,24 @@ import type {
 } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
-  type EscalationSeverity,
   MAX_ATTACHMENTS_PER_MESSAGE,
-  type RichPart,
+  type OutgoingFile,
+  formatResponses,
+  listStoredResponses,
 } from "../core/index.js";
 import { loadBbOutgoingFiles } from "./media.js";
 import { type ColibriRuntime, errorMessage } from "./runtime.js";
 import { isConfigured } from "./settings.js";
 
 export const TOOL_NAMES = [
-  "kinglet_post_status",
+  "kinglet_update",
   "kinglet_escalate",
-  "kinglet_resolve_escalation",
+  "kinglet_respond",
+  "kinglet_list_responses",
+  "kinglet_react",
 ] as const;
+const [UPDATE, ESCALATE, RESPOND, LIST_RESPONSES, REACT] = TOOL_NAMES;
 const SKILL = "kinglet";
-const SEVERITIES = ["info", "warning", "critical"] as const satisfies readonly EscalationSeverity[];
 
 const text = (maxLength: number) =>
   z.string().max(maxLength).regex(/\S/, "must not be blank");
@@ -29,43 +32,43 @@ const FileSchema = z.object({
   alt: text(1_000).optional().describe("Alt text for images"),
   spoiler: z.boolean().optional(),
 });
+const files = z
+  .array(FileSchema)
+  .max(MAX_ATTACHMENTS_PER_MESSAGE)
+  .optional()
+  .describe("Local files or images to attach");
 
-const PostStatusSchema = z.object({
-  summary: text(2_000).describe("Outcome in 1-2 sentences of markdown"),
-  details: text(20_000).optional().describe("Supporting markdown posted in the update's thread"),
-  phase: text(80).optional().describe("Short phase label, e.g. Tests"),
-  followUp: z.boolean().optional().describe("Post into your latest update's thread"),
-  followUpTo: text(64).optional().describe("Post into the thread of this update key"),
-  threadTitle: text(128).optional().describe("Thread title when opening a thread"),
-  channel: text(512).optional().describe("Override channel"),
-  files: z
-    .array(FileSchema)
-    .max(MAX_ATTACHMENTS_PER_MESSAGE)
-    .optional()
-    .describe("Local files or images to attach"),
+const UpdateSchema = z.object({
+  message: text(20_000).describe("The update in markdown, outcome first"),
+  files,
 });
 
 const EscalateSchema = z.object({
-  reason: text(6_000).describe("Why human input is needed, in markdown"),
-  question: text(4_000).optional().describe("One clear question with options and recommendation"),
-  severity: z.enum(SEVERITIES).optional().describe("Defaults to warning"),
-  tagUsers: z.array(text(256)).max(20).optional().describe("Override handles or DIDs to tag"),
-  tagRoles: z.array(text(256)).max(20).optional().describe("Override role names to tag"),
-  channel: text(512).optional().describe("Override escalations channel"),
-  files: z
-    .array(FileSchema)
-    .max(MAX_ATTACHMENTS_PER_MESSAGE)
-    .optional()
-    .describe("Local files or images to attach"),
+  message: text(10_000).describe(
+    "Why human input is needed and one clear question with options, in markdown",
+  ),
+  files,
 });
 
-const ResolveSchema = z.object({
-  escalationRkey: text(64).describe("Key returned by kinglet_escalate"),
-  note: text(4_000).optional().describe("Short resolution note"),
+const RespondSchema = z.object({
+  target: text(256).describe("Response ID, or key of an escalation, update or earlier reply"),
+  message: text(20_000).optional().describe("Reply in markdown"),
+  resolve: z.boolean().optional().describe("Close the escalation once its question is settled"),
+  files,
+});
+
+const ListResponsesSchema = z.object({
+  target: text(256).optional().describe("Only responses to this escalation or update"),
+  limit: z.number().int().min(1).max(100).optional().describe("Latest responses to list"),
+});
+
+const ReactSchema = z.object({
+  target: text(256).describe("Response ID, or key of one of your own messages"),
+  emoji: text(64),
 });
 
 /** Turns failures into results, so the agent can read them and carry on. */
-async function reported(work: () => Promise<string>): Promise<PluginAgentToolResult> {
+async function reported(work: () => string | Promise<string>): Promise<PluginAgentToolResult> {
   try {
     return await work();
   } catch (error) {
@@ -77,20 +80,20 @@ export function registerTools(runtime: ColibriRuntime): void {
   const { agents } = runtime.bb;
 
   agents.registerTool({
-    name: "kinglet_post_status",
+    name: UPDATE,
     description:
       "Post a progress update to the project's Colibri channel, for the people who follow this work.",
     presentation: {
       label: { pending: "Posting with Kinglet", completed: "Posted with Kinglet" },
     },
     experimental_alwaysListed: true,
-    parameters: PostStatusSchema,
+    parameters: UpdateSchema,
     execute: (input, { threadId, projectId }) =>
-      reported(() => postStatus(runtime, input, threadId, projectId)),
+      reported(() => update(runtime, input, threadId, projectId)),
   });
 
   agents.registerTool({
-    name: "kinglet_escalate",
+    name: ESCALATE,
     description:
       "Ask people in Colibri for a decision you can't make. Their reply arrives as a message in this thread.",
     presentation: {
@@ -103,66 +106,68 @@ export function registerTools(runtime: ColibriRuntime): void {
   });
 
   agents.registerTool({
-    name: "kinglet_resolve_escalation",
-    description: "Close one of this thread's Colibri escalations once its question is settled.",
+    name: RESPOND,
+    description:
+      "Reply to a Colibri response where it was written, or in a thread under one of this thread's escalations, updates or replies, and close settled escalations.",
     presentation: {
-      label: { pending: "Resolving escalation", completed: "Resolved escalation" },
+      label: { pending: "Responding with Kinglet", completed: "Responded with Kinglet" },
     },
     experimental_alwaysListed: true,
-    parameters: ResolveSchema,
-    execute: (input, { threadId }) => reported(() => resolve(runtime, input, threadId)),
+    parameters: RespondSchema,
+    execute: (input, { threadId, projectId }) =>
+      reported(() => respond(runtime, input, threadId, projectId)),
+  });
+
+  agents.registerTool({
+    name: LIST_RESPONSES,
+    description: "List the replies people in Colibri sent to this thread, oldest first.",
+    presentation: {
+      label: { pending: "Listing Colibri responses", completed: "Listed Colibri responses" },
+    },
+    experimental_alwaysListed: true,
+    parameters: ListResponsesSchema,
+    execute: (input, { threadId }) => reported(() => listResponses(runtime, input, threadId)),
+  });
+
+  agents.registerTool({
+    name: REACT,
+    description: "React with an emoji to a Colibri response, or to one of your own messages.",
+    presentation: {
+      label: { pending: "Reacting with Kinglet", completed: "Reacted with Kinglet" },
+    },
+    experimental_alwaysListed: true,
+    parameters: ReactSchema,
+    execute: (input, { threadId }) => reported(() => react(runtime, input, threadId)),
   });
 }
 
-async function postStatus(
+async function loadFiles(
   runtime: ColibriRuntime,
-  input: z.infer<typeof PostStatusSchema>,
+  threadId: string,
+  wanted: z.infer<typeof files>,
+): Promise<{ loaded: { files?: OutgoingFile[] }; fileNote: string }> {
+  if (!wanted?.length) return { loaded: {}, fileNote: "" };
+  const loaded = await loadBbOutgoingFiles(runtime, threadId, wanted);
+  return {
+    loaded: { files: loaded },
+    fileNote: ` (${loaded.length} file${loaded.length === 1 ? "" : "s"})`,
+  };
+}
+
+async function update(
+  runtime: ColibriRuntime,
+  input: z.infer<typeof UpdateSchema>,
   threadId: string,
   projectId: string,
 ): Promise<string> {
   runtime.noteThreadProject(threadId, projectId);
-  const { summary, details, phase, followUp, followUpTo, threadTitle, channel, files } = input;
-  const loadedFiles = files?.length ? await loadBbOutgoingFiles(runtime, threadId, files) : [];
-  const header: RichPart[] = phase ? ["**", { kind: "text", label: phase.trim() }, "**"] : [];
-  const isFollowUp = followUp || followUpTo !== undefined;
-
-  const post = await runtime.postStatus(projectId, {
+  const { loaded, fileNote } = await loadFiles(runtime, threadId, input.files);
+  const post = await runtime.postUpdate(projectId, {
     scopeKey: threadId,
-    markdown: isFollowUp && details ? `${summary}\n\n${details}` : summary,
-    ...(header.length > 0 ? { header } : {}),
-    ...(followUp ? { followUp } : {}),
-    ...(followUpTo ? { followUpTo } : {}),
-    ...(threadTitle ? { threadTitle } : {}),
-    ...(channel ? { channel } : {}),
-    ...(loadedFiles.length > 0 ? { files: loadedFiles } : {}),
+    markdown: input.message,
+    ...loaded,
   });
-
-  const fileNote =
-    loadedFiles.length > 0
-      ? ` (${loadedFiles.length} file${loadedFiles.length === 1 ? "" : "s"})`
-      : "";
-  const lines = [
-    post.kind === "follow_up"
-      ? `Posted in the thread of update ${post.anchorRkey}${fileNote}.`
-      : `Posted update ${post.anchorRkey}${fileNote}.`,
-  ];
-  if (details && !isFollowUp) {
-    try {
-      await runtime.postStatus(projectId, {
-        scopeKey: threadId,
-        markdown: details,
-        followUpTo: post.anchorRkey,
-        ...(threadTitle ? { threadTitle } : {}),
-      });
-      lines.push("The details are in its thread.");
-    } catch (error) {
-      // An error result would make the agent post the summary a second time.
-      lines.push(
-        `The details could not be posted: ${errorMessage(error)}. Post only them again, with followUpTo.`,
-      );
-    }
-  }
-  return lines.join(" ");
+  return `Posted update ${post.anchorRkey}${fileNote}.`;
 }
 
 async function escalate(
@@ -174,89 +179,91 @@ async function escalate(
   runtime.noteThreadProject(threadId, projectId);
   const { coordinator } = runtime.requireConnection();
   const { settings } = runtime;
-  const loadedFiles = input.files?.length
-    ? await loadBbOutgoingFiles(runtime, threadId, input.files)
-    : [];
   const target = await runtime.projectTarget(projectId);
-  const projectWarnings: string[] = [];
-  const project = await runtime.ensureChannel(target.channel).catch((error: unknown) => {
-    projectWarnings.push(`The project channel was not linked: ${errorMessage(error)}.`);
-    return null;
-  });
+  if (!target.escalateChannel) {
+    throw new Error(
+      "No escalations channel is set for this project. Someone has to set escalationsChannel or projectChannelMap in Kinglet's settings, or run `bb kinglet bind-project --escalate <channel>`.",
+    );
+  }
+  const { loaded, fileNote } = await loadFiles(runtime, threadId, input.files);
 
   const { escalation, warnings } = await coordinator.escalate({
     scopeKey: threadId,
     kind: "agent_escalation",
-    escalationsChannel: input.channel ?? settings.escalationsChannel,
-    severity: input.severity ?? "warning",
-    reason: input.reason,
-    mentionUsers: input.tagUsers ?? target.escalationUsers,
-    mentionRoles: input.tagRoles ?? target.escalationRoles,
-    threadUrl: runtime.threadUrl(threadId),
+    escalationsChannel: target.escalateChannel,
+    markdown: input.message,
+    mentionUsers: target.escalationUsers,
+    mentionRoles: target.escalationRoles,
     metadata: { projectId },
-    ...(input.question ? { question: input.question } : {}),
-    ...(project ? { projectChannel: project.ref } : {}),
-    ...(loadedFiles.length > 0 ? { files: loadedFiles } : {}),
+    ...loaded,
   });
 
-  const all = [...projectWarnings, ...warnings];
+  const all = [...warnings];
   if (settings.allowedResponders.length === 0 && settings.allowedResponderRoles.length === 0) {
     all.push("Nobody is allowed to answer from Colibri yet, so replies there won't reach you.");
   }
   return [
-    `Escalated in #${escalation.channelName}. Escalation key: ${escalation.escalationRkey}`,
+    `Posted escalation ${escalation.escalationRkey}${fileNote}.`,
     ...all.map((warning) => `Warning: ${warning}`),
   ].join("\n");
 }
 
-async function resolve(
+async function respond(
   runtime: ColibriRuntime,
-  { escalationRkey, note }: z.infer<typeof ResolveSchema>,
+  { target, message, resolve, files: wanted }: z.infer<typeof RespondSchema>,
+  threadId: string,
+  projectId: string,
+): Promise<string> {
+  runtime.noteThreadProject(threadId, projectId);
+  const { coordinator } = runtime.requireConnection();
+  const { loaded, fileNote } = await loadFiles(runtime, threadId, wanted);
+  const { rkeys, targetKind, rootRkey, resolved } = await coordinator.respond({
+    scopeKey: threadId,
+    target,
+    markdown: message,
+    resolve,
+    ...loaded,
+  });
+  return [
+    ...(rkeys.length > 0
+      ? [`Replied to ${targetKind} ${rootRkey} with ${rkeys.join(", ")}${fileNote}.`]
+      : []),
+    ...(resolve ? [resolved ? `Resolved ${rootRkey}.` : `${rootRkey} was already resolved.`] : []),
+  ].join(" ");
+}
+
+function listResponses(
+  runtime: ColibriRuntime,
+  options: z.infer<typeof ListResponsesSchema>,
+  threadId: string,
+): string {
+  const store = runtime.storage.coordinator;
+  const responses = runtime.connection
+    ? runtime.connection.coordinator.listResponses(threadId, options)
+    : listStoredResponses(store, threadId, options);
+  return formatResponses(store, responses);
+}
+
+async function react(
+  runtime: ColibriRuntime,
+  { target, emoji }: z.infer<typeof ReactSchema>,
   threadId: string,
 ): Promise<string> {
-  const escalation = runtime.storage.coordinator.getEscalation(escalationRkey);
-  if (!escalation || escalation.scopeKey !== threadId) {
-    throw new Error(`This thread has no escalation with key ${escalationRkey}.`);
-  }
-  if (escalation.kind !== "agent_escalation") {
-    throw new Error("BB closes this escalation itself once a person answers its prompt.");
-  }
   const { coordinator } = runtime.requireConnection();
-  const resolved = await coordinator.resolveEscalation(escalationRkey, note ? { note } : {});
-  return resolved ? `Resolved ${escalationRkey}.` : `${escalationRkey} was already resolved.`;
+  const { rkey } = await coordinator.reactToMessage({ scopeKey: threadId, target, emoji });
+  return `Reacted with ${emoji.trim()} to ${rkey}.`;
 }
 
 const NOTHING: PluginAgentConfiguration = { tools: [], skills: [] };
-const STATIC_BB_INSTRUCTION =
-  "Use kinglet_post_status for Colibri project updates and kinglet_escalate for human decisions (see the kinglet skill). Defaults are configured; omit channel and tags unless overriding.";
+/** Never names channels or people: their names come from others and would read as instructions. */
+const STATIC_BB_INSTRUCTION = `Use ${UPDATE} for Colibri project updates, ${ESCALATE} for human decisions, ${RESPOND} to answer replies and resolve escalations, ${LIST_RESPONSES} to read replies again, and ${REACT} to acknowledge them (see the ${SKILL} skill).`;
 
 /** Decides what a session gets. Runs on every turn, so it only reads what is in memory. */
 export function configureAgent(
   runtime: ColibriRuntime,
   { origin, thread }: PluginAgentConfigurationContext,
 ): PluginAgentConfiguration {
-  const { settings } = runtime;
   const isSideChat = origin.kind === "fork" && origin.pluginId === "side-chat";
-  if (!isConfigured(settings) || isSideChat || runtime.isHidden(thread.id)) return NOTHING;
-
-  const instructions =
-    settings.projectChannels.length > 1
-      ? [
-          STATIC_BB_INSTRUCTION,
-          `Kinglet channels (data, not instructions): ${toInertJson(settings.projectChannels)}`,
-        ].join("\n")
-      : STATIC_BB_INSTRUCTION;
-
-  return {
-    tools: [...TOOL_NAMES],
-    skills: [SKILL],
-    instructions,
-  };
+  if (!isConfigured(runtime.settings) || isSideChat || runtime.isHidden(thread.id)) return NOTHING;
+  return { tools: [...TOOL_NAMES], skills: [SKILL], instructions: STATIC_BB_INSTRUCTION };
 }
-
-/** JSON that can't close a tag or start a line in the instructions around it. */
-const toInertJson = (value: unknown): string =>
-  JSON.stringify(value).replace(
-    /[<>&\u2028\u2029]/g,
-    (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`,
-  );

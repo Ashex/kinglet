@@ -99,9 +99,8 @@ async function onSettled(
       const isTracked = runtime.storage.coordinator.hasActivity(thread.id);
       if (!autoNotifyOnSettled || !isTracked || isInternal(thread)) return;
       const summary = redactSecrets(event.lastAssistantText ?? "").trim();
-      await runtime.postStatus(thread.projectId, {
+      await runtime.notify(thread.projectId, {
         scopeKey: thread.id,
-        followUp: true,
         markdown: [
           `✅ **Finished:** ${titleOf(thread)}`,
           ...(summary ? [excerpt(summary, MAX_SUMMARY_BYTES)] : []),
@@ -112,13 +111,12 @@ async function onSettled(
 
     case "failed": {
       if (!(await runtime.isEligible(thread))) return;
-      const url = runtime.threadUrl(thread.id);
-      await runtime.postStatus(thread.projectId, {
+      if (!(await runtime.projectTarget(thread.projectId)).updateChannel) return;
+      await runtime.postUpdate(thread.projectId, {
         scopeKey: thread.id,
         markdown: [
           `🚨 **Failed:** ${titleOf(thread)}`,
           ...(event.error?.trim() ? [codeBlock(excerpt(redactSecrets(event.error), MAX_ERROR_BYTES))] : []),
-          ...(url ? [`[Open the agent thread](<${url}>)`] : []),
         ].join("\n\n"),
       });
       return;
@@ -126,9 +124,8 @@ async function onSettled(
 
     case "cancelled":
       if (event.entry.originPluginId !== pluginId || isInternal(thread)) return;
-      await runtime.postStatus(thread.projectId, {
+      await runtime.notify(thread.projectId, {
         scopeKey: thread.id,
-        followUp: true,
         markdown: "A reply from Colibri was removed from the queue in BB before the agent read it.",
       });
   }

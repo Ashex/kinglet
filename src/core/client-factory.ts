@@ -353,10 +353,11 @@ export function formatInboundPrompt(
 ): string {
   const handle = message.authorHandle;
   const author = handle && handle !== "handle.invalid" ? `@${handle}` : message.authorDid;
+  const id = inFrame(match.responseId ?? message.rkey);
   const subject =
     match.kind === "escalation"
       ? `escalation ${match.escalation.escalationRkey}`
-      : `status update ${match.anchor.anchorRkey}`;
+      : `update ${match.anchor.anchorRkey}`;
   const notes =
     options.attachmentNotes !== undefined
       ? options.attachmentNotes
@@ -365,7 +366,7 @@ export function formatInboundPrompt(
         : [];
 
   return [
-    `[Colibri reply from ${inFrame(author)} in ${inFrame(match.displayLocation)}] Re: ${subject}`,
+    `[Colibri reply ${id} from ${inFrame(author)} in ${inFrame(match.displayLocation)}] Re: ${subject}`,
     message.text.trim(),
     ...notes,
   ]

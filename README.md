@@ -9,10 +9,13 @@ One package (`bb-plugin-kinglet`) serves two hosts:
 
 ## What Kinglet does
 
-- **Flat updates with lazy threads:** Agents post milestones to a project channel with `kinglet_post_status` and can attach images or binary files. Follow-up details open a thread under that update only when needed.
-- **Targeted escalations:** Agents call `kinglet_escalate` to tag specific people or roles in an escalations channel (with optional attached images or files) and close resolved questions with `kinglet_resolve_escalation`.
-- **Unanswered prompt safety net:** Approvals, structured questions, and plan reviews that stay unanswered past a grace period escalate automatically, while secrets are redacted and UI-only forms stay inside the host.
-- **Two-way allowlisted replies and attachments:** Replies (including images and files) to escalations, status updates, or threads under either message route back to the agent only when sent by an explicitly allowed account DID or Space role.
+- **Per-project channels:** Each project has an updates channel and an escalations channel, with global fallbacks. The operator chooses them, not the agent.
+- **Flat updates:** Agents post milestones with `kinglet_update`, each as one body of Markdown with optional images or files, and without a thread.
+- **Targeted escalations:** Agents ask for decisions with `kinglet_escalate`, which tags the people or roles configured for the project, or else whoever may answer.
+- **Threaded follow-ups and resolution:** `kinglet_respond` answers a person where they wrote, in a thread or in the channel. To add to its own update, escalation, or inline reply, the agent posts in a thread under it, which Kinglet opens or reuses. The same tool closes settled escalations.
+- **Response history and reactions:** Agents review earlier replies with `kinglet_list_responses` and acknowledge them with `kinglet_react`.
+- **Unanswered prompt safety net:** Approvals, structured questions, and plan reviews that stay unanswered past a grace period escalate automatically. Secrets are redacted, and UI-only forms stay inside the host.
+- **Allowlisted replies and attachments:** Text, images, and files sent in reply reach the agent only from an allowed account DID or Space role.
 
 ## Install
 
@@ -28,7 +31,7 @@ bb plugin install https://github.com/Ashex/kinglet
 bb plugin install .
 ```
 
-Next, add the bot account in Kinglet's settings, join your Space with `bb kinglet join <invite>`, and set your responder allowlist. For every setting and CLI command, see [Setup guide](SETUP.md).
+Next, add the bot account in Kinglet's settings and join your Space with `bb kinglet join <invite>`. Then set your updates channel and responder allowlist. For every setting and CLI command, see [Setup guide](SETUP.md).
 
 ### Install in standalone OMP
 
@@ -40,7 +43,7 @@ omp plugin install https://github.com/Ashex/kinglet
 omp plugin link .
 ```
 
-Next, save credentials in `~/.omp/agent/kinglet/credentials.json` with mode `0600`, join your Space with `/kinglet join <invite>`, and configure `allowedResponders` in `~/.omp/agent/kinglet/config.json`. For full OMP configuration and security rules, see [Setup guide](SETUP.md).
+Next, save credentials in `~/.omp/agent/kinglet/credentials.json` with mode `0600`, join your Space with `/kinglet join <invite>`, and configure `updatesChannel` and `allowedResponders` in `~/.omp/agent/kinglet/config.json`. For full OMP configuration and security rules, see [Setup guide](SETUP.md).
 
 ## Documentation
 

@@ -12,6 +12,7 @@ export const CONFIGURED = {
   password: "hunter2",
   spaceDid: SPACE,
   allowedResponders: ALICE,
+  updatesChannel: "proj-foo",
   trackAllProjects: true,
 };
 

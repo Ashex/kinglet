@@ -1,4 +1,3 @@
-import { basename } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import {
   type ColibriClientLike,
@@ -7,12 +6,16 @@ import {
   type CoreLogger,
   type EscalateInput,
   type EscalateResult,
+  type InboundResponseRecord,
   type PostStatusInput,
   type PostStatusResult,
+  type ReactResult,
+  type RespondInput,
+  type RespondResult,
   type ResolvedChannel,
   SpaceDirectory,
   type connectColibri,
-  slugifyProjectChannel,
+  listStoredResponses,
 } from "../core/index.js";
 import {
   type Env,
@@ -36,9 +39,11 @@ import {
 } from "./session-store.js";
 
 export const TOOL_NAMES = [
-  "kinglet_post_status",
+  "kinglet_update",
   "kinglet_escalate",
-  "kinglet_resolve_escalation",
+  "kinglet_respond",
+  "kinglet_list_responses",
+  "kinglet_react",
 ] as const;
 
 /** Every session has its own store, so one key covers it, also after the session was branched. */
@@ -50,7 +55,8 @@ const READY_MS = 20_000;
 const MIN_RETRY_MS = 5_000;
 const MAX_RETRY_MS = 15 * 60_000;
 
-const CHANNEL_KEY = "kinglet.omp.channel";
+const UPDATE_CHANNEL_KEY = "kinglet.omp.channel";
+const ESCALATE_CHANNEL_KEY = "kinglet.omp.escalate-channel";
 const REPORTING_KEY = "kinglet.omp.reporting";
 const POSTED_KEY = "kinglet.omp.posted";
 
@@ -209,8 +215,10 @@ export class OmpRuntime {
     if (this.#ctx) this.#begin(this.#ctx);
   }
 
-  setChannel(ref: string): void {
-    this.#session?.kv.set(CHANNEL_KEY, ref);
+  /** Chooses channels for this session only. One that is left out stays as it is. */
+  setChannels({ update, escalate }: { update?: string; escalate?: string }): void {
+    if (update) this.#session?.kv.set(UPDATE_CHANNEL_KEY, update);
+    if (escalate) this.#session?.kv.set(ESCALATE_CHANNEL_KEY, escalate);
   }
 
   /** Makes the agent's tools match whether this session can report. */
@@ -420,13 +428,14 @@ export class OmpRuntime {
 
   // Posting ------------------------------------------------------------------------------
 
-  /** Where this session posts: `/kinglet channel`, the settings, or `#proj-<directory>`. */
-  get projectChannel(): string {
-    return (
-      this.#session?.kv.get(CHANNEL_KEY) ||
-      this.config.projectChannel ||
-      slugifyProjectChannel(basename(this.#ctx?.cwd ?? process.cwd()))
-    );
+  /** Where this session posts: `/kinglet channel`, or else the settings. Empty when nobody chose. */
+  get updateChannel(): string {
+    return this.#session?.kv.get(UPDATE_CHANNEL_KEY) || this.config.updatesChannel;
+  }
+
+  /** Where this session escalates, chosen the same way. */
+  get escalateChannel(): string {
+    return this.#session?.kv.get(ESCALATE_CHANNEL_KEY) || this.config.escalationsChannel;
   }
 
   /** Finds a channel, creating it when that is turned on. */
@@ -445,47 +454,67 @@ export class OmpRuntime {
     });
   }
 
-  /** Follow-ups stay with the update they follow, whatever the project's channel. */
-  async postStatus(
-    input: Omit<PostStatusInput, "projectChannel" | "scopeKey"> & { channel?: string },
-  ): Promise<PostStatusResult> {
-    const { coordinator, store } = await this.ready();
-    const { channel, ...status } = input;
-    const joinsThread =
-      status.followUpTo !== undefined ||
-      (status.followUp && store.getLatestAnchorForScope(SCOPE_KEY) !== null);
-    const projectChannel = joinsThread
-      ? ""
-      : (await this.ensureChannel(channel ?? this.projectChannel)).ref;
-    const result = await coordinator.postStatus({ ...status, scopeKey: SCOPE_KEY, projectChannel });
+  /** Posts a new update in the session's channel. */
+  async postUpdate(input: Pick<PostStatusInput, "markdown" | "files">): Promise<PostStatusResult> {
+    const { coordinator } = await this.ready();
+    if (!this.updateChannel) {
+      throw new Error(
+        "No updates channel is set for this session. The user has to run `/kinglet channel --update <channel>`, or set updatesChannel or projectChannelMap in ~/.omp/agent/kinglet/config.json.",
+      );
+    }
+    const { ref } = await this.ensureChannel(this.updateChannel);
+    const result = await coordinator.postStatus({
+      ...input,
+      scopeKey: SCOPE_KEY,
+      projectChannel: ref,
+    });
     this.#session?.kv.set(POSTED_KEY, "1");
     return result;
   }
 
+  /** Replies to the session's latest update, or posts one if there is none and a channel is set. */
+  async notify(markdown: string): Promise<void> {
+    const { store } = await this.ready();
+    const latest = store.getLatestAnchorForScope(SCOPE_KEY);
+    if (latest) await this.respond({ target: latest.anchorRkey, markdown, openThread: false });
+    else if (this.updateChannel) await this.postUpdate({ markdown });
+  }
+
   async escalate(
-    input: Omit<EscalateInput, "scopeKey" | "projectChannel" | "escalationsChannel"> & {
-      channel?: string;
-    },
+    input: Pick<EscalateInput, "kind" | "interactionId" | "markdown" | "files">,
   ): Promise<EscalateResult> {
     const { coordinator } = await this.ready();
-    const { config } = this;
-    const { channel, ...escalation } = input;
-    // The link to the project channel is optional, so a missing one doesn't stop an escalation.
-    const notes: string[] = [];
-    const project = await this.ensureChannel(this.projectChannel).catch((error: unknown) => {
-      notes.push(`The project channel was not linked: ${errorMessage(error)}.`);
-      return null;
-    });
+    if (!this.escalateChannel) {
+      throw new Error(
+        "No escalations channel is set for this session. The user has to run `/kinglet channel --escalate <channel>`, or set escalationsChannel or projectChannelMap in ~/.omp/agent/kinglet/config.json.",
+      );
+    }
     const result = await coordinator.escalate({
-      mentionUsers: config.defaultEscalationUsers,
-      mentionRoles: config.defaultEscalationRoles,
-      ...escalation,
+      ...input,
       scopeKey: SCOPE_KEY,
-      escalationsChannel: channel ?? config.escalationsChannel,
-      ...(project ? { projectChannel: project.ref } : {}),
+      escalationsChannel: this.escalateChannel,
+      mentionUsers: this.config.defaultEscalationUsers,
+      mentionRoles: this.config.defaultEscalationRoles,
     });
     this.#session?.kv.set(POSTED_KEY, "1");
-    return { ...result, warnings: [...notes, ...result.warnings] };
+    return result;
+  }
+
+  async respond(input: Omit<RespondInput, "scopeKey">): Promise<RespondResult> {
+    const { coordinator } = await this.ready();
+    return coordinator.respond({ ...input, scopeKey: SCOPE_KEY });
+  }
+
+  async react(input: { target: string; emoji: string }): Promise<ReactResult> {
+    const { coordinator } = await this.ready();
+    return coordinator.reactToMessage({ ...input, scopeKey: SCOPE_KEY });
+  }
+
+  /** What people answered, also while there is no connection. */
+  listResponses(options: { target?: string; limit?: number }): InboundResponseRecord[] {
+    if (this.#connection) return this.#connection.coordinator.listResponses(SCOPE_KEY, options);
+    if (!this.#session) throw new Error("Kinglet isn't running in this session.");
+    return listStoredResponses(this.#session.coordinator, SCOPE_KEY, options);
   }
 }
 

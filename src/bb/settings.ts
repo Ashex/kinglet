@@ -1,6 +1,12 @@
 import type { PluginSettingDescriptors, PluginSettingsValues } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { externalUrl, isDid } from "../core/index.js";
+import {
+  PROJECT_CHANNELS_HELP,
+  type ProjectChannelMap,
+  isDid,
+  normalizeChannel,
+  parseProjectChannels,
+} from "../core/index.js";
 
 const MAX_GRACE_SECONDS = 3600;
 
@@ -13,115 +19,17 @@ const splitList = (value: string): string[] => [
   ),
 ];
 
-const normalizeChannel = (value: string): string | null => {
-  const trimmed = value.trim();
-  if (trimmed === "") return null;
-  if (trimmed.startsWith("at:space/") || trimmed.startsWith("at://")) return trimmed;
-  const clean = trimmed.replace(/^#+/, "").trim();
-  return clean === "" ? null : clean;
-};
-
-const ChannelNameSchema = z
-  .string()
-  .refine((value) => normalizeChannel(value) !== null, "expected a channel");
-const ProjectChannelListSchema = z.array(ChannelNameSchema);
-const ProjectChannelMapSchema = z.record(
-  z.string().refine((value) => value.trim() !== "", "expected a project ID or name"),
-  z.union([
-    ChannelNameSchema,
-    z.strictObject({
-      channel: ChannelNameSchema,
-      escalationUsers: z.array(z.string()).optional(),
-      escalationRoles: z.array(z.string()).optional(),
-    }),
-  ]),
-);
-
-export interface ParsedProjectChannels {
-  byProject: ProjectChannelMap;
-  channels: readonly string[];
-}
-
-function parseProjectChannels(value: string): ParsedProjectChannels | null {
-  const trimmed = value.trim();
-  if (trimmed === "") return { byProject: new Map(), channels: [] };
-
-  if (trimmed.startsWith("{")) {
-    let json: unknown;
-    try {
-      json = JSON.parse(trimmed);
-    } catch {
-      return null;
-    }
-    const parsed = ProjectChannelMapSchema.safeParse(json);
-    if (!parsed.success) return null;
-    return {
-      byProject: new Map(
-        Object.entries(parsed.data).map(([project, entry]) => {
-          const channel = normalizeChannel(typeof entry === "string" ? entry : entry.channel)!;
-          return [project.trim(), typeof entry === "string" ? { channel } : { ...entry, channel }];
-        }),
-      ),
-      channels: [],
-    };
-  }
-
-  if (trimmed.startsWith("[")) {
-    let json: unknown;
-    try {
-      json = JSON.parse(trimmed);
-    } catch {
-      return null;
-    }
-    const parsed = ProjectChannelListSchema.safeParse(json);
-    if (!parsed.success) return null;
-    const channels = [...new Set(parsed.data.map((entry) => normalizeChannel(entry)!))];
-    return { byProject: new Map(), channels };
-  }
-
-  const byProject = new Map<string, ProjectChannelEntry>();
-  const channels: string[] = [];
-  const seen = new Set<string>();
-
-  for (const rawItem of trimmed.split(/[,\n]/)) {
-    const item = rawItem.trim();
-    if (item === "") continue;
-
-    if (item.startsWith("at:space/") || item.startsWith("at://")) {
-      if (!seen.has(item)) {
-        seen.add(item);
-        channels.push(item);
-      }
-      continue;
-    }
-
-    if (item.includes("=") || item.includes(":")) {
-      const match = /^([^=:]+?)\s*[:=]\s*(.+)$/.exec(item);
-      if (!match) return null;
-      const project = match[1]?.trim() ?? "";
-      const channel = normalizeChannel(match[2] ?? "");
-      if (project === "" || channel === null) return null;
-      byProject.set(project, { channel });
-      continue;
-    }
-
-    const channel = normalizeChannel(item);
-    if (channel === null) return null;
-    if (!seen.has(channel)) {
-      seen.add(channel);
-      channels.push(channel);
-    }
-  }
-
-  return { byProject, channels };
-}
-
 const isHttpUrl = (value: string): boolean =>
   URL.canParse(value) && /^https?:$/.test(new URL(value).protocol);
 
 /** An empty value leaves the setting unset, so every check accepts one. */
 const optional = (check: (value: string) => boolean, message: string) =>
   z.string().refine((value) => value.trim() === "" || check(value.trim()), message);
+
+const optionalChannel = optional(
+  (value) => normalizeChannel(value) !== null,
+  "Enter a channel name or an at:space/... reference",
+);
 
 export const settingDescriptors = {
   identifier: {
@@ -150,23 +58,35 @@ export const settingDescriptors = {
     experimental_schema: optional(isDid, "Enter a DID such as did:plc:abc123"),
     default: "",
   },
+  updatesChannel: {
+    type: "string",
+    label: "Updates channel",
+    description:
+      "Channel name or at:space/... reference for projects without their own. Leave empty to post updates only for projects that have one.",
+    experimental_schema: optionalChannel,
+    default: "",
+  },
   escalationsChannel: {
     type: "string",
     label: "Escalations channel",
-    description: "Channel name or at:space/... reference.",
+    description:
+      "Channel name or at:space/... reference for projects without their own. Leave empty to escalate only for projects that have one.",
+    experimental_schema: optionalChannel,
     default: "escalations",
   },
   defaultEscalationUsers: {
     type: "string",
     label: "People to tag",
-    description: "Handles or DIDs tagged in escalations, separated by commas or lines.",
+    description: 
+      "Handles or DIDs tagged in escalations, separated by commas or lines. When this and Roles to tag are both empty, escalations tag the people and roles that may answer.",
     experimental_multiline: true,
     default: "",
   },
   defaultEscalationRoles: {
     type: "string",
     label: "Roles to tag",
-    description: "Role names or keys tagged in escalations, separated by commas or lines.",
+    description: 
+      "Role names or keys tagged in escalations, separated by commas or lines. When this and People to tag are both empty, escalations tag the people and roles that may answer.",
     experimental_multiline: true,
     default: "",
   },
@@ -223,49 +143,31 @@ export const settingDescriptors = {
   autoNotifyOnSettled: {
     type: "boolean",
     label: "Post a summary when a tracked thread finishes",
-    default: true,
-  },
-  publicAppUrl: {
-    type: "string",
-    label: "Public BB URL",
-    description: "Used for links to threads. Leave empty to use the address BB is configured with.",
-    experimental_schema: optional(
-      (value) => externalUrl(value) !== null,
-      "Enter an http(s) URL that people on other machines can open",
-    ),
-    default: "",
+    default: false,
   },
   projectChannelMap: {
     type: "string",
     label: "Project channels",
     description:
-      'Channel names or at:space/... references separated by commas or lines, optional project=channel pairs, or a JSON array/object (for example {"project": {"channel", "escalationUsers", "escalationRoles"}}).',
+      'One project ID or name per line, as "project = updates-channel, escalations-channel" or "project: update=..., escalate=...". Or a JSON object such as {"project": {"updateChannel", "escalateChannel", "escalationUsers", "escalationRoles"}}.',
     experimental_multiline: true,
     experimental_schema: z
       .string()
-      .refine(
-        (value) => parseProjectChannels(value) !== null,
-        "Enter channel names separated by commas or lines, project=channel pairs, or a JSON array/object",
-      ),
+      .refine((value) => parseProjectChannels(value) !== null, PROJECT_CHANNELS_HELP),
     default: "",
   },
 } satisfies PluginSettingDescriptors;
 
 export type RawBbSettings = PluginSettingsValues<typeof settingDescriptors>;
 
-export interface ProjectChannelEntry {
-  channel: string;
-  escalationUsers?: string[];
-  escalationRoles?: string[];
-}
-/** By project ID or name. */
-export type ProjectChannelMap = ReadonlyMap<string, ProjectChannelEntry>;
-
 export interface BbSettings {
   identifier: string;
   password: string;
   appViewUrl: string;
   spaceDid: string;
+  /** Where projects without their own channel post. Empty when there is none. */
+  updatesChannel: string;
+  /** Where projects without their own channel escalate. Empty when there is none. */
   escalationsChannel: string;
   defaultEscalationUsers: string[];
   defaultEscalationRoles: string[];
@@ -277,25 +179,23 @@ export interface BbSettings {
   trackAllProjects: boolean;
   gracePeriodSeconds: number;
   autoNotifyOnSettled: boolean;
-  publicAppUrl: string;
   projectChannelMap: ProjectChannelMap;
-  projectChannels: readonly string[];
+  /** Why the stored `projectChannelMap` is ignored. */
+  projectChannelMapError: string | null;
 }
 
 /** BB validates on save, but not what was stored before. Invalid values fall back to the safe one. */
 export function parseBbSettings(raw: RawBbSettings): BbSettings {
   const spaceDid = raw.spaceDid.trim();
   const { gracePeriodSeconds: grace } = raw;
-  const parsedChannels = parseProjectChannels(raw.projectChannelMap) ?? {
-    byProject: new Map(),
-    channels: [],
-  };
+  const projectChannelMap = parseProjectChannels(raw.projectChannelMap);
   return {
     identifier: raw.identifier.trim(),
     password: raw.password ?? "",
     appViewUrl: raw.appViewUrl.trim(),
     spaceDid: isDid(spaceDid) ? spaceDid : "",
-    escalationsChannel: raw.escalationsChannel.trim() || settingDescriptors.escalationsChannel.default,
+    updatesChannel: normalizeChannel(raw.updatesChannel) ?? "",
+    escalationsChannel: normalizeChannel(raw.escalationsChannel) ?? "",
     defaultEscalationUsers: splitList(raw.defaultEscalationUsers),
     defaultEscalationRoles: splitList(raw.defaultEscalationRoles),
     allowedResponders: splitList(raw.allowedResponders).filter(isDid),
@@ -308,9 +208,10 @@ export function parseBbSettings(raw: RawBbSettings): BbSettings {
       ? Math.min(MAX_GRACE_SECONDS, Math.max(0, grace))
       : settingDescriptors.gracePeriodSeconds.default,
     autoNotifyOnSettled: raw.autoNotifyOnSettled,
-    publicAppUrl: raw.publicAppUrl.trim(),
-    projectChannelMap: parsedChannels.byProject,
-    projectChannels: parsedChannels.channels,
+    projectChannelMap: projectChannelMap ?? new Map(),
+    projectChannelMapError: projectChannelMap
+      ? null
+      : `The projectChannelMap setting is ignored. ${PROJECT_CHANNELS_HELP}.`,
   };
 }
 

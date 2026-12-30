@@ -9,10 +9,13 @@ const MENTION_ROLES = "mention.roles";
 const USAGE = [
   "/kinglet status: show the connection, who may answer, and open escalations",
   "/kinglet join <invite>: join a Space with the bot account",
-  "/kinglet channel <name or reference>: choose where this session posts",
+  "/kinglet channel [updates] [escalations]: choose where this session posts and escalates, also as --update <channel> and --escalate <channel>",
   "/kinglet test [message]: post a test message and check who escalations would notify",
   "/kinglet enable | disable: turn reporting on or off for this session",
 ];
+const CHANNEL_USAGE =
+  "Usage: /kinglet channel [updates] [escalations], or --update <channel> and --escalate <channel>";
+const NOT_SET = "no channel set";
 const SUBCOMMANDS = ["status", "join", "channel", "test", "enable", "disable"];
 
 export function registerCommands(pi: ExtensionAPI, runtime: OmpRuntime, baseDir: string): void {
@@ -50,7 +53,7 @@ async function run(
     case "join":
       return join(runtime, baseDir, ctx, argument);
     case "channel":
-      return chooseChannel(runtime, argument);
+      return chooseChannels(runtime, argument);
     case "test":
       return sendTest(runtime, argument);
     case "enable":
@@ -87,8 +90,8 @@ function describeStatus(runtime: OmpRuntime): string[] {
   return [
     state,
     `Space: ${config.spaceDid || "none"}`,
-    `Project channel: ${runtime.projectChannel}${latest ? ` (last post in #${latest.channelName})` : ""}`,
-    `Escalations: ${config.escalationsChannel}`,
+    `Updates: ${runtime.updateChannel || NOT_SET}${latest ? ` (last post in #${latest.channelName})` : ""}`,
+    `Escalations: ${runtime.escalateChannel || NOT_SET}`,
     `Sign-in: ${
       authSlot ? (authSlot.index === null ? "in memory only" : `slot ${authSlot.index}`) : "none"
     }`,
@@ -138,23 +141,66 @@ async function join(
   return lines;
 }
 
-async function chooseChannel(runtime: OmpRuntime, nameOrRef: string): Promise<string[]> {
-  if (!nameOrRef) return [`This session posts in ${runtime.projectChannel}.`];
+/** Reads `[updates] [escalations]`, `--update <channel>` and `--escalate <channel>`. */
+function parseChannels(argument: string): { update?: string; escalate?: string } {
+  const chosen: { update?: string; escalate?: string } = {};
+  const choose = (key: "update" | "escalate", channel: string | undefined) => {
+    if (!channel || channel.startsWith("--") || chosen[key]) throw new Error(CHANNEL_USAGE);
+    chosen[key] = channel;
+  };
+  const words = argument.split(/\s+/).filter(Boolean);
+  const positional: string[] = [];
+  while (words.length > 0) {
+    const word = words.shift() ?? "";
+    const [, flag, value] = /^--(update|escalate)(?:=(.*))?$/.exec(word) ?? [];
+    if (flag === "update" || flag === "escalate") choose(flag, value ?? words.shift());
+    else positional.push(word);
+  }
+  const [update, escalate, ...rest] = positional;
+  if (rest.length > 0) throw new Error(CHANNEL_USAGE);
+  if (update) choose("update", update);
+  if (escalate) choose("escalate", escalate);
+  return chosen;
+}
+
+async function chooseChannels(runtime: OmpRuntime, argument: string): Promise<string[]> {
+  const { update, escalate } = parseChannels(argument);
+  if (!update && !escalate) {
+    return [
+      `Updates: ${runtime.updateChannel || NOT_SET}`,
+      `Escalations: ${runtime.escalateChannel || NOT_SET}`,
+    ];
+  }
   const { directory } = await runtime.ready();
-  const channel = await directory.resolveChannel(nameOrRef);
-  if (!channel) throw new Error(`Channel "${nameOrRef}" doesn't exist or isn't visible to the bot.`);
-  runtime.setChannel(channel.ref);
-  return [`This session now posts in #${channel.name}.`];
+  const find = async (nameOrRef: string | undefined) => {
+    if (!nameOrRef) return undefined;
+    const channel = await directory.resolveChannel(nameOrRef);
+    if (channel) return channel;
+    throw new Error(`Channel "${nameOrRef}" doesn't exist or isn't visible to the bot.`);
+  };
+  // Both, before anything changes.
+  const updates = await find(update);
+  const escalations = await find(escalate);
+  runtime.setChannels({ update: updates?.ref, escalate: escalations?.ref });
+  return [
+    ...(updates ? [`This session now posts in #${updates.name}.`] : []),
+    ...(escalations ? [`This session now escalates in #${escalations.name}.`] : []),
+  ];
 }
 
 async function sendTest(runtime: OmpRuntime, message: string): Promise<string[]> {
   const { client, coordinator, directory } = await runtime.ready();
-  const { escalationsChannel, defaultEscalationUsers, defaultEscalationRoles } = runtime.config;
-  const channel = await directory.resolveChannel(escalationsChannel);
-  if (!channel) throw new Error(`The escalations channel "${escalationsChannel}" doesn't exist.`);
+  const { defaultEscalationUsers, defaultEscalationRoles } = runtime.config;
+  const wanted = runtime.escalateChannel || runtime.updateChannel;
+  if (!wanted) throw new Error(`There is no channel to post in. ${CHANNEL_USAGE}`);
+  const channel = await directory.resolveChannel(wanted);
+  if (!channel) throw new Error(`The channel "${wanted}" doesn't exist.`);
 
   const text = message || "Test message from Kinglet in OMP. The Colibri connection works.";
   const rkey = await coordinator.sendDirect(channel.ref, compileRichMessage([text]));
+  if (!runtime.escalateChannel) {
+    return [`Posted ${rkey} in #${channel.name}.`, "Warning: No escalations channel is set."];
+  }
   const { warnings } = await directory.resolveMentionTargets({
     users: defaultEscalationUsers,
     roles: defaultEscalationRoles,

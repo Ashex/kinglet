@@ -139,7 +139,7 @@ Thread events belong to the Space, so watching the Space is enough to receive th
 
 **Impact.** You can't use thread events to notice new messages in a thread you don't watch.
 
-**In this repository.** `subscribeLive` in `src/core/client-factory.ts` passes on the event types in `HANDLED_EVENTS`. `handleLiveEvent` in `src/core/coordinator.ts` watches a new thread, then reads what was already written in it.
+**In this repository.** `subscribeLive` in `src/core/client-factory.ts` passes on the event types in `HANDLED_EVENTS`. When someone opens a thread under one of the bot's messages, `handleLiveEvent` in `src/core/coordinator.ts` watches it, then reads what was already written in it.
 
 ## Catch-up after downtime
 
@@ -168,7 +168,7 @@ Use `placementOf(message)`, not `rkey`: a moved message keeps its key but gets a
 
 **Workaround.** Refuse to save `colibri.catchup.v1:*` while a message is in progress. Hold back the whole value: `CatchUp` starts from the later of the cursor and `seenAt` minus 60 seconds, so an old cursor next to a new `seenAt` has no effect (Tested).
 
-**In this repository.** Both `sdkStore` in `src/bb/storage.ts` and `createOmpSdkStore` in `src/omp/session-store.ts` skip the write while `holdCursors()` is true. The hosts connect that to `ColibriCoordinator.hasUnsettledReplies`.
+**In this repository.** Both `sdkStore` in `src/bb/storage.ts` and `createOmpSdkStore` in `src/omp/session-store.ts` skip the write while `holdCursors()` is true. BB connects that to `ColibriCoordinator.hasUnsettledReplies`, and OMP to `OmpInteractions.isMissingReplies`.
 
 ### Messages can arrive twice
 
@@ -178,7 +178,7 @@ Use `placementOf(message)`, not `rkey`: a moved message keeps its key but gets a
 
 **Workaround.** Claim each message in one atomic step before you act on it. Use `message.uri` as the key: a record key is only unique within one author's repository.
 
-**In this repository.** `claimReply` is an `INSERT OR IGNORE` in `src/bb/storage.ts`. `#handle` in `src/core/coordinator.ts` checks the sender, claims, delivers, then marks the reply as delivered. A failed delivery releases the claim.
+**In this repository.** `claimReply` is an `INSERT OR IGNORE` in `src/bb/storage.ts`. `#handle` in `src/core/coordinator.ts` checks the sender, claims, delivers, stores replies meant for the agent, then marks the reply as delivered. A failed delivery releases the claim.
 
 ### A partial catch-up leaves a gap
 
@@ -265,7 +265,7 @@ If `settled` rejects, also call `client.outbox.discard(ticket.seq)`. A failed se
 
 `can()` is also `false` for a real channel that hasn't been fetched yet.
 
-**In this repository.** `canInChannel` in `src/core/client-factory.ts` throws for threads, and fetches unknown channels first. `#displayLocation` in `src/core/coordinator.ts` gets titles from `getThread`.
+**In this repository.** `canInChannel` in `src/core/client-factory.ts` throws for threads, and fetches unknown channels first. `displayLocation` in `src/core/coordinator.ts` names the parent channel from the stored record, so routing a reply never looks up its thread.
 
 ### One page of messages is 50
 
@@ -291,7 +291,7 @@ Lexicon `maxLength` counts UTF-8 bytes, not characters. An emoji often takes fou
 | Thread `name` | 1 to 128 | `lexicons:thread.json` |
 | Code block `lang` | At most 32 | `lexicons:richtext/facet.json` |
 
-**In this repository.** `src/core/facets.ts` has `utf8Length`, `truncateUtf8`, `slugifyProjectChannel` and `chunkMarkdownMessages`. The chunker measures the text after markdown is removed, because that is what gets stored. `src/core/coordinator.ts` shortens thread titles.
+**In this repository.** `src/core/facets.ts` has `utf8Length`, `truncateUtf8` and `chunkMarkdownMessages`. The chunker measures the text after markdown is removed, because that is what gets stored. `src/core/directory.ts` rejects channel names over 32 bytes and shortens channel descriptions. `makeThreadTitle` in `src/core/coordinator.ts` shortens thread names.
 
 ### Facets
 
@@ -390,19 +390,19 @@ The names are from `@colibri-social/lexicons/dist/permissions.js`. The AppView e
 | `channel.view` | Read a channel |
 | `message.send` | Post updates, escalations and replies |
 | `message.attach` | Attach files |
-| `message.react` | Mark replies and escalations with ✅ |
-| `thread.create` | Open a thread. It must also be allowed to post in the channel (`lexicons:thread/create.json`). |
-| `channel.create` | Create project channels, if that is turned on |
+| `message.react` | Mark replies and escalations with ✅, and add the reactions agents choose |
+| `thread.create` | Open a thread for follow-ups. It must also be allowed to post in the channel (`lexicons:thread/create.json`). |
+| `channel.create` | Create updates channels, if that is turned on |
 | `mention.roles` | Notify roles that aren't `mentionable` |
 
 All but `channel.create` can be changed per channel, through overrides. `viewer.permissions` on a channel view lists what the account may do there after overrides, and `channel.can()` reads that list.
 
 **In this repository.** A missing permission is handled where there is an alternative:
 
-- **`thread.create`**: `#sendOverflow` in `src/core/coordinator.ts` sends the rest of a long update as replies.
-- **`message.react`**: `#react` in the same file logs the failure.
+- **`message.react`**: `#react` in `src/core/coordinator.ts` logs a failed ✅. `reactToMessage` reports a failed reaction to the agent that asked for it.
+- **`thread.create`**: `#placeFor` in the same file logs the failure, and `kinglet_respond` replies inline in the channel instead.
 - **`mention.roles`**: `resolveMentionTargets` in `src/core/directory.ts` adds a warning to the result.
-- **`channel.create`**: `#ensureChannel` in the same file says what is missing.
+- **`channel.create`**: `#ensureChannel` in `src/core/directory.ts` says what is missing.
 
 ## Recheck after an upgrade
 

@@ -1,16 +1,11 @@
 import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import {
-  type EscalationSeverity,
-  MAX_ATTACHMENTS_PER_MESSAGE,
-  type RichPart,
-} from "../core/index.js";
+import { MAX_ATTACHMENTS_PER_MESSAGE, type OutgoingFile, formatResponses } from "../core/index.js";
 import { errorMessage } from "./files.js";
 import { type FileAttachmentInput, loadOmpOutgoingFiles } from "./media.js";
 import type { OmpRuntime } from "./runtime.js";
 import { TOOL_NAMES } from "./runtime.js";
 
-const [POST_STATUS, ESCALATE, RESOLVE] = TOOL_NAMES;
-const SEVERITIES = ["info", "warning", "critical"] as const satisfies readonly EscalationSeverity[];
+const [UPDATE, ESCALATE, RESPOND, LIST_RESPONSES, REACT] = TOOL_NAMES;
 
 /** The tools stay inactive until a session that reports turns them on. */
 const PRESENTATION = {
@@ -21,30 +16,26 @@ const PRESENTATION = {
 } as const;
 
 // OMP checks the parameters against the schemas below, but its types don't carry over.
-interface PostStatusParams {
-  summary: string;
-  details?: string | undefined;
-  phase?: string | undefined;
-  followUp?: boolean | undefined;
-  followUpTo?: string | undefined;
-  threadTitle?: string | undefined;
-  channel?: string | undefined;
+interface MessageParams {
+  message: string;
   files?: FileAttachmentInput[] | undefined;
 }
 
-interface EscalateParams {
-  reason: string;
-  question?: string | undefined;
-  severity?: EscalationSeverity | undefined;
-  tagUsers?: string[] | undefined;
-  tagRoles?: string[] | undefined;
-  channel?: string | undefined;
+interface RespondParams {
+  target: string;
+  message?: string | undefined;
+  resolve?: boolean | undefined;
   files?: FileAttachmentInput[] | undefined;
 }
 
-interface ResolveParams {
-  escalationRkey: string;
-  note?: string | undefined;
+interface ListResponsesParams {
+  target?: string | undefined;
+  limit?: number | undefined;
+}
+
+interface ReactParams {
+  target: string;
+  emoji: string;
 }
 
 interface Report {
@@ -56,7 +47,6 @@ interface Report {
 export function registerTools(pi: ExtensionAPI, runtime: OmpRuntime): void {
   const { zod: z } = pi;
   const text = (maxLength: number) => z.string().max(maxLength).regex(/\S/, "must not be blank");
-  const names = () => z.array(text(256)).max(20).optional();
   const files = () =>
     z
       .array(
@@ -72,24 +62,16 @@ export function registerTools(pi: ExtensionAPI, runtime: OmpRuntime): void {
 
   pi.registerTool({
     ...PRESENTATION,
-    name: POST_STATUS,
-    label: "Kinglet Status",
+    name: UPDATE,
+    label: "Kinglet Update",
     description:
       "Post a progress update to the project's Colibri channel, for the people who follow this work.",
     parameters: z.object({
-      summary: text(2_000).describe("Outcome in 1-2 sentences of markdown"),
-      details: text(20_000)
-        .optional()
-        .describe("Supporting markdown posted in the update's thread"),
-      phase: text(80).optional().describe("Short phase label, e.g. Tests"),
-      followUp: z.boolean().optional().describe("Post into your latest update's thread"),
-      followUpTo: text(64).optional().describe("Post into the thread of this update key"),
-      threadTitle: text(128).optional().describe("Thread title when opening a thread"),
-      channel: text(512).optional().describe("Override channel"),
+      message: text(20_000).describe("The update in markdown, outcome first"),
       files: files(),
     }),
     execute: (_id, params, _signal, _onUpdate, ctx) =>
-      reported(ctx, () => postStatus(runtime, ctx, params as PostStatusParams)),
+      reported(ctx, () => update(runtime, ctx, params as MessageParams)),
   });
 
   pi.registerTool({
@@ -99,31 +81,55 @@ export function registerTools(pi: ExtensionAPI, runtime: OmpRuntime): void {
     description:
       "Ask people in Colibri for a decision you can't make. Their reply arrives as a message in this session.",
     parameters: z.object({
-      reason: text(6_000).describe("Why human input is needed, in markdown"),
-      question: text(4_000)
-        .optional()
-        .describe("One clear question with options and recommendation"),
-      severity: z.enum(SEVERITIES).optional().describe("Defaults to warning"),
-      tagUsers: names().describe("Override handles or DIDs to tag"),
-      tagRoles: names().describe("Override role names to tag"),
-      channel: text(512).optional().describe("Override escalations channel"),
+      message: text(10_000).describe(
+        "Why human input is needed and one clear question with options, in markdown",
+      ),
       files: files(),
     }),
     execute: (_id, params, _signal, _onUpdate, ctx) =>
-      reported(ctx, () => escalate(runtime, ctx, params as EscalateParams)),
+      reported(ctx, () => escalate(runtime, ctx, params as MessageParams)),
   });
 
   pi.registerTool({
     ...PRESENTATION,
-    name: RESOLVE,
-    label: "Kinglet Resolve",
-    description: "Close one of this session's Colibri escalations once its question is settled.",
+    name: RESPOND,
+    label: "Kinglet Respond",
+    description:
+      "Reply to a Colibri response where it was written, or in a thread under one of this session's escalations, updates or replies, and close settled escalations.",
     parameters: z.object({
-      escalationRkey: text(64).describe("Key returned by kinglet_escalate"),
-      note: text(4_000).optional().describe("Short resolution note"),
+      target: text(256).describe("Response ID, or key of an escalation, update or earlier reply"),
+      message: text(20_000).optional().describe("Reply in markdown"),
+      resolve: z.boolean().optional().describe("Close the escalation once its question is settled"),
+      files: files(),
     }),
     execute: (_id, params, _signal, _onUpdate, ctx) =>
-      reported(ctx, () => resolve(runtime, params as ResolveParams)),
+      reported(ctx, () => respond(runtime, ctx, params as RespondParams)),
+  });
+
+  pi.registerTool({
+    ...PRESENTATION,
+    name: LIST_RESPONSES,
+    label: "Kinglet Responses",
+    description: "List the replies people in Colibri sent to this session, oldest first.",
+    parameters: z.object({
+      target: text(256).optional().describe("Only responses to this escalation or update"),
+      limit: z.number().int().min(1).max(100).optional().describe("Latest responses to list"),
+    }),
+    execute: (_id, params, _signal, _onUpdate, ctx) =>
+      reported(ctx, async () => listResponses(runtime, params as ListResponsesParams)),
+  });
+
+  pi.registerTool({
+    ...PRESENTATION,
+    name: REACT,
+    label: "Kinglet React",
+    description: "React with an emoji to a Colibri response, or to one of your own messages.",
+    parameters: z.object({
+      target: text(256).describe("Response ID, or key of one of your own messages"),
+      emoji: text(64),
+    }),
+    execute: (_id, params, _signal, _onUpdate, ctx) =>
+      reported(ctx, () => react(runtime, params as ReactParams)),
   });
 }
 
@@ -144,74 +150,40 @@ async function reported(
   }
 }
 
-async function postStatus(
+function loadFiles(
   runtime: OmpRuntime,
   ctx: ExtensionContext,
-  params: PostStatusParams,
+  wanted: FileAttachmentInput[] | undefined,
+): { loaded: { files?: OutgoingFile[] }; fileNote: string } {
+  if (!wanted?.length) return { loaded: {}, fileNote: "" };
+  const attachments = runtime.session?.attachmentsDirIfExists() ?? null;
+  const loaded = loadOmpOutgoingFiles(ctx.cwd, attachments, wanted);
+  return {
+    loaded: { files: loaded },
+    fileNote: ` (${loaded.length} file${loaded.length === 1 ? "" : "s"})`,
+  };
+}
+
+async function update(
+  runtime: OmpRuntime,
+  ctx: ExtensionContext,
+  { message, files }: MessageParams,
 ): Promise<Report> {
-  const { summary, details, phase, followUp, followUpTo, threadTitle, channel, files } = params;
-  const loadedFiles = files?.length
-    ? loadOmpOutgoingFiles(ctx.cwd, runtime.session?.attachmentsDirIfExists() ?? null, files)
-    : [];
-  const header: RichPart[] = phase ? ["**", { kind: "text", label: phase.trim() }, "**"] : [];
-  const isFollowUp = followUp || followUpTo !== undefined;
-
-  const post = await runtime.postStatus({
-    markdown: isFollowUp && details ? `${summary}\n\n${details}` : summary,
-    ...(header.length > 0 ? { header } : {}),
-    ...(followUp ? { followUp } : {}),
-    ...(followUpTo ? { followUpTo } : {}),
-    ...(threadTitle ? { threadTitle } : {}),
-    ...(channel ? { channel } : {}),
-    ...(loadedFiles.length > 0 ? { files: loadedFiles } : {}),
-  });
-
-  const fileNote =
-    loadedFiles.length > 0
-      ? ` (${loadedFiles.length} file${loadedFiles.length === 1 ? "" : "s"})`
-      : "";
-  const lines = [
-    post.kind === "follow_up"
-      ? `Posted in the thread of update ${post.anchorRkey}${fileNote}.`
-      : `Posted update ${post.anchorRkey}${fileNote}.`,
-  ];
-  if (details && !isFollowUp) {
-    try {
-      await runtime.postStatus({
-        markdown: details,
-        followUpTo: post.anchorRkey,
-        ...(threadTitle ? { threadTitle } : {}),
-      });
-      lines.push("The details are in its thread.");
-    } catch (error) {
-      // An error result would make the agent post the summary a second time.
-      lines.push(
-        `The details could not be posted: ${errorMessage(error)}. Post only them again, with followUpTo.`,
-      );
-    }
-  }
-  const { kind, anchorRkey, channelRef } = post;
-  return { text: lines.join(" "), details: { kind, anchorRkey, channelRef } };
+  const { loaded, fileNote } = loadFiles(runtime, ctx, files);
+  const { anchorRkey, channelRef } = await runtime.postUpdate({ markdown: message, ...loaded });
+  return { text: `Posted update ${anchorRkey}${fileNote}.`, details: { anchorRkey, channelRef } };
 }
 
 async function escalate(
   runtime: OmpRuntime,
   ctx: ExtensionContext,
-  params: EscalateParams,
+  { message, files }: MessageParams,
 ): Promise<Report> {
-  const { reason, question, severity, tagUsers, tagRoles, channel, files } = params;
-  const loadedFiles = files?.length
-    ? loadOmpOutgoingFiles(ctx.cwd, runtime.session?.attachmentsDirIfExists() ?? null, files)
-    : [];
+  const { loaded, fileNote } = loadFiles(runtime, ctx, files);
   const { escalation, warnings } = await runtime.escalate({
     kind: "agent_escalation",
-    severity: severity ?? "warning",
-    reason,
-    ...(question ? { question } : {}),
-    ...(tagUsers ? { mentionUsers: tagUsers } : {}),
-    ...(tagRoles ? { mentionRoles: tagRoles } : {}),
-    ...(channel ? { channel } : {}),
-    ...(loadedFiles.length > 0 ? { files: loadedFiles } : {}),
+    markdown: message,
+    ...loaded,
   });
 
   const { allowedResponders, allowedResponderRoles } = runtime.config;
@@ -222,26 +194,43 @@ async function escalate(
   const { escalationRkey, channelName } = escalation;
   return {
     text: [
-      `Escalated in #${channelName}. Escalation key: ${escalationRkey}`,
+      `Posted escalation ${escalationRkey}${fileNote}.`,
       ...all.map((warning) => `Warning: ${warning}`),
     ].join("\n"),
     details: { escalationRkey, channelName, warnings: all },
   };
 }
 
-async function resolve(
+async function respond(
   runtime: OmpRuntime,
-  { escalationRkey, note }: ResolveParams,
+  ctx: ExtensionContext,
+  { target, message, resolve, files }: RespondParams,
 ): Promise<Report> {
-  const { coordinator, store } = await runtime.ready();
-  const escalation = store.getEscalation(escalationRkey);
-  if (!escalation) throw new Error(`This session has no escalation with key ${escalationRkey}.`);
-  if (escalation.kind !== "agent_escalation") {
-    throw new Error("OMP closes this escalation itself once a person answers its prompt.");
-  }
-  const resolved = await coordinator.resolveEscalation(escalationRkey, note ? { note } : {});
+  const { loaded, fileNote } = loadFiles(runtime, ctx, files);
+  const result = await runtime.respond({ target, markdown: message, resolve, ...loaded });
+  const { targetKind, rootRkey, rkeys, inThread, resolved } = result;
   return {
-    text: resolved ? `Resolved ${escalationRkey}.` : `${escalationRkey} was already resolved.`,
-    details: { escalationRkey, resolved },
+    text: [
+      ...(rkeys.length > 0
+        ? [`Replied to ${targetKind} ${rootRkey} with ${rkeys.join(", ")}${fileNote}.`]
+        : []),
+      ...(resolve ? [resolved ? `Resolved ${rootRkey}.` : `${rootRkey} was already resolved.`] : []),
+    ].join(" "),
+    details: { targetKind, rootRkey, rkeys, inThread, resolved },
   };
+}
+
+function listResponses(runtime: OmpRuntime, params: ListResponsesParams): Report {
+  const responses = runtime.listResponses(params);
+  const store = runtime.session?.coordinator;
+  if (!store) throw new Error("Kinglet isn't running in this session.");
+  return {
+    text: formatResponses(store, responses),
+    details: { responseIds: responses.map(({ responseId }) => responseId) },
+  };
+}
+
+async function react(runtime: OmpRuntime, { target, emoji }: ReactParams): Promise<Report> {
+  const { targetKind, rkey } = await runtime.react({ target, emoji });
+  return { text: `Reacted with ${emoji.trim()} to ${rkey}.`, details: { targetKind, rkey } };
 }

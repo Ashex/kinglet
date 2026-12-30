@@ -36,7 +36,7 @@ const MAX_SUBJECT_BYTES = 6_000;
 type ApprovalAnswer = "once" | "session" | "deny";
 type PlanChoice = "execute" | "compact" | "keep" | "refine";
 type Parsed<T> = { ok: true; value: T } | { ok: false; hint: string };
-type Prompt = Pick<EscalateInput, "kind" | "reason" | "question">;
+type Prompt = Pick<EscalateInput, "kind" | "markdown">;
 
 /** A prompt that waits in OMP. It is in `#waiting` until someone answers it. */
 interface Waiting {
@@ -148,12 +148,17 @@ export class OmpInteractions {
   }
 
   async #escalate(id: string, waiting: Waiting, prompt: Prompt): Promise<void> {
+    if (!this.#runtime.escalateChannel) {
+      this.#runtime.logger.warn("didn't escalate a prompt, because no escalations channel is set", {
+        id,
+      });
+      return;
+    }
     const connection = await this.#runtime.ready();
     if (this.#waiting.get(id) !== waiting) return;
     const { escalation, warnings }: EscalateResult = await this.#runtime.escalate({
       ...prompt,
       interactionId: id,
-      severity: "warning",
     });
     if (warnings.length > 0) {
       this.#runtime.logger.warn("escalated a prompt with warnings", { id, warnings });
@@ -411,12 +416,11 @@ function describeApproval(
     ...(event.reason ? [`Given reason: ${literal(excerpt(redactSecrets(event.reason), 1_000))}`] : []),
   ];
   if (!event.answerable) {
-    return { kind: "omp_ui_only", reason: [...what, UI_ONLY_HINT].join("\n\n") };
+    return { kind: "omp_ui_only", markdown: [...what, UI_ONLY_HINT].join("\n\n") };
   }
   return {
     kind: "omp_approval",
-    reason: what.join("\n\n"),
-    question: approvalInstructions(approvalAnswers(event, allowSession)),
+    markdown: [...what, approvalInstructions(approvalAnswers(event, allowSession))].join("\n\n"),
   };
 }
 
@@ -468,11 +472,11 @@ function parsePlanReply(text: string, choices: readonly PlanChoice[]): Parsed<Pl
 function describePlan(event: PlanReviewRequestedEvent, title: string | undefined): Prompt {
   return {
     kind: "omp_plan_review",
-    reason: [
+    markdown: [
       `${agentName(title)} has a plan to review: ${literal(excerpt(redactSecrets(event.title), 200))}`,
       content(event.planContent),
+      planInstructions(planChoices(event)),
     ].join("\n\n"),
-    question: planInstructions(planChoices(event)),
   };
 }
 

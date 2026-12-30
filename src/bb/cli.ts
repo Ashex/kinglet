@@ -6,9 +6,10 @@ import {
   defineCli,
 } from "@get-bb/plugin-sdk";
 import { type ColibriClientLike, compileRichMessage } from "../core/index.js";
-import { resolveProjectTarget } from "./projects.js";
+import { type ProjectTarget, entryTags, globalTags, resolveProjectTarget } from "./projects.js";
 import { type ColibriRuntime, type Connection, type RuntimeDeps, errorMessage } from "./runtime.js";
 import { missingSettings, splitList } from "./settings.js";
+import type { ProjectBinding } from "./storage.js";
 
 const MENTION_ROLES = "mention.roles";
 const JSON_OPTION = {
@@ -78,11 +79,19 @@ export function createCli(runtime: ColibriRuntime, deps: RuntimeDeps): PluginCli
       }),
 
       "bind-project": cliCommand({
-        summary: "Choose the channel a project posts in",
-        positionals: [
-          { name: "channel", description: "Channel name or at:space/... reference", required: true },
-        ],
+        summary: "Choose the channels a project posts and escalates in",
+        positionals: [{ name: "channel", description: "Same as --update", required: false }],
         options: {
+          update: {
+            type: "string",
+            placeholder: "channel",
+            description: "Channel name or at:space/... reference for updates",
+          },
+          escalate: {
+            type: "string",
+            placeholder: "channel",
+            description: "Channel name or at:space/... reference for escalations",
+          },
           project: {
             type: "string",
             description: "Project ID. Defaults to the current project",
@@ -106,7 +115,21 @@ export function createCli(runtime: ColibriRuntime, deps: RuntimeDeps): PluginCli
               hint: "Add `--project <id>`. `bb project list` shows the IDs.",
             });
           }
-          return bindProject(runtime, deps, connected(), positionals.channel, projectId, options);
+          if (positionals.channel !== undefined && options.update !== undefined) {
+            throw new PluginCliError("the updates channel is given twice", {
+              code: "conflicting_channels",
+              hint: "Use either the positional channel or `--update <channel>`.",
+            });
+          }
+          const { escalate, users, roles } = options;
+          const changes = { update: positionals.channel ?? options.update, escalate, users, roles };
+          if (Object.values(changes).every((change) => change === undefined)) {
+            throw new PluginCliError("nothing to change", {
+              code: "missing_change",
+              hint: "Give a channel, `--update`, `--escalate`, `--users` or `--roles`.",
+            });
+          }
+          return bindProject(runtime, deps, connected(), projectId, changes);
         },
       }),
 
@@ -115,7 +138,7 @@ export function createCli(runtime: ColibriRuntime, deps: RuntimeDeps): PluginCli
         options: {
           channel: {
             type: "string",
-            description: "Channel name or reference. Defaults to the escalations channel",
+            description: "Channel name or reference. Defaults to the global escalations channel, then the updates one",
           },
           message: { type: "string", description: "Text to post instead of the default" },
         },
@@ -136,13 +159,17 @@ function readStatus(runtime: ColibriRuntime) {
     lastError: runtime.lastError,
     did: connection?.client.did ?? null,
     spaceDid: settings.spaceDid || null,
-    escalationsChannel: settings.escalationsChannel,
+    updatesChannel: settings.updatesChannel || null,
+    escalationsChannel: settings.escalationsChannel || null,
+    warnings: settings.projectChannelMapError ? [settings.projectChannelMapError] : [],
     allowedResponders: settings.allowedResponders,
     allowedResponderRoles: settings.allowedResponderRoles,
-    projects: [...runtime.bindings.values()].map(({ projectId, channelName, channelRef }) => ({
-      projectId,
-      channelName,
-      channelRef,
+    projects: [...runtime.bindings.values()].map((binding) => ({
+      projectId: binding.projectId,
+      channelName: binding.channelName || null,
+      channelRef: binding.channelRef || null,
+      escalateChannelName: binding.escalateChannelName || null,
+      escalateChannelRef: binding.escalateChannelRef || null,
     })),
     openEscalations: storage.coordinator
       .listOpenEscalations()
@@ -169,17 +196,25 @@ function describeStatus(status: Status): string[] {
   return [
     `Kinglet: ${connection}`,
     `Space: ${status.spaceDid ?? "none"}`,
-    `Escalations: #${status.escalationsChannel.replace(/^#/, "")}`,
+    `Updates: ${shownChannel(status.updatesChannel)}`,
+    `Escalations: ${shownChannel(status.escalationsChannel)}`,
     `May answer: ${responders.join(", ") || "nobody, so replies are ignored"}`,
     ...status.projects.map(
-      ({ projectId, channelName }) => `Project ${projectId}: #${channelName}`,
+      ({ projectId, channelName, escalateChannelName }) =>
+        `Project ${projectId}: updates ${shownChannel(channelName, "not bound")}, escalations ${shownChannel(escalateChannelName, "not bound")}`,
     ),
     `Open escalations: ${status.openEscalations.length}`,
     ...status.openEscalations.map(
       ({ escalationRkey, kind, threadId }) => `  ${escalationRkey}  ${kind}  thread ${threadId}`,
     ),
+    ...status.warnings.map((warning) => `Warning: ${warning}`),
   ];
 }
+
+const shownChannel = (
+  channel: string | null,
+  otherwise = "none, except for projects with their own",
+): string => (!channel ? otherwise : channel.startsWith("at:") ? channel : `#${channel}`);
 
 /** Works before a Space is set, which is when joining one is needed. */
 async function join(
@@ -230,13 +265,20 @@ async function join(
   ]);
 }
 
+interface BindingChanges {
+  update: string | undefined;
+  escalate: string | undefined;
+  users: string | undefined;
+  roles: string | undefined;
+}
+
+/** Changes a project's binding. Whatever isn't mentioned stays as it is. */
 async function bindProject(
   runtime: ColibriRuntime,
   deps: RuntimeDeps,
-  { client, directory }: Connection,
-  channel: string,
+  connection: Connection,
   projectId: string,
-  people: { users: string | undefined; roles: string | undefined },
+  changes: BindingChanges,
 ): Promise<PluginCliResult> {
   const project = await runtime.projectRef(projectId);
   if (project.name === null) {
@@ -245,34 +287,42 @@ async function bindProject(
       hint: "`bb project list` shows the IDs.",
     });
   }
-  const found = await resolveChannel(directory, channel);
+  const find = async (channel: string | undefined) =>
+    channel === undefined ? undefined : resolveChannel(connection.directory, channel);
+  const update = await find(changes.update);
+  const escalate = await find(changes.escalate);
 
   const current = runtime.bindings.get(projectId);
-  const escalationUsers = splitCsv(people.users) ?? current?.escalationUsers ?? [];
-  const escalationRoles = splitCsv(people.roles) ?? current?.escalationRoles ?? [];
-  runtime.bindProject({
+  const binding: ProjectBinding = {
     projectId,
-    channelRef: found.ref,
-    channelName: found.name,
-    escalationUsers,
-    escalationRoles,
+    channelRef: update?.ref ?? current?.channelRef ?? "",
+    channelName: update?.name ?? current?.channelName ?? "",
+    escalateChannelRef: escalate?.ref ?? current?.escalateChannelRef ?? null,
+    escalateChannelName: escalate?.name ?? current?.escalateChannelName ?? null,
+    escalationUsers: splitCsv(changes.users) ?? current?.escalationUsers ?? [],
+    escalationRoles: splitCsv(changes.roles) ?? current?.escalationRoles ?? [],
     updatedAt: deps.now(),
-  });
+  };
+  runtime.bindProject(binding);
 
   const target = resolveProjectTarget(project, runtime.settings, runtime.bindings);
-  const warnings = await mentionWarnings(
-    runtime,
-    { client, directory },
-    escalationUsers,
-    escalationRoles,
-  );
-  if (target.source === "setting") {
-    warnings.unshift(
-      `The projectChannelMap setting sends this project to ${target.channel}, and it wins.`,
-    );
-  }
+  const overridden = (what: string, channel: string | null) =>
+    `The projectChannelMap setting sends this project's ${what} to ${channel}, and it wins.`;
+  const warnings = [
+    ...(binding.channelRef && target.updateSource === "setting"
+      ? [overridden("updates", target.updateChannel)]
+      : []),
+    ...(binding.escalateChannelRef && target.escalateSource === "setting"
+      ? [overridden("escalations", target.escalateChannel)]
+      : []),
+    ...(target.escalateChannel
+      ? await mentionWarnings(connection, [target])
+      : ["No escalations channel is set for this project, so it can't escalate."]),
+  ];
   return printed([
-    `${project.name} now posts in #${found.name}.`,
+    ...(update ? [`${project.name} now posts in #${update.name}.`] : []),
+    ...(escalate ? [`${project.name} now escalates in #${escalate.name}.`] : []),
+    ...(update || escalate ? [] : [`Changed who ${project.name}'s escalations tag.`]),
     ...warnings.map((warning) => `Warning: ${warning}`),
   ]);
 }
@@ -282,26 +332,46 @@ async function sendTest(
   connection: Connection,
   options: { channel: string | undefined; message: string | undefined },
 ): Promise<PluginCliResult> {
-  const { settings, bindings } = runtime;
-  const channel = await resolveChannel(
-    connection.directory,
-    options.channel ?? settings.escalationsChannel,
-  );
+  const { settings } = runtime;
+  const wanted = options.channel ?? (settings.escalationsChannel || settings.updatesChannel);
+  if (!wanted) {
+    throw new PluginCliError("no channel to post in", {
+      code: "missing_channel",
+      hint: "Add `--channel <channel>`, or set escalationsChannel or updatesChannel.",
+    });
+  }
+  const channel = await resolveChannel(connection.directory, wanted);
   const text =
     options.message?.trim() || "Test message from Kinglet in BB. The Colibri connection works.";
   const rkey = await connection.coordinator.sendDirect(channel.ref, compileRichMessage([text]));
 
-  const entries = [...settings.projectChannelMap.values(), ...bindings.values()];
-  const warnings = await mentionWarnings(
-    runtime,
-    connection,
-    [...settings.defaultEscalationUsers, ...entries.flatMap((e) => e.escalationUsers ?? [])],
-    [...settings.defaultEscalationRoles, ...entries.flatMap((e) => e.escalationRoles ?? [])],
-  );
+  const warnings = await mentionWarnings(connection, await escalationTargets(runtime));
   return printed([
     `Posted ${rkey} in #${channel.name}.`,
     ...warnings.map((warning) => `Warning: ${warning}`),
   ]);
+}
+
+type EscalationTarget = Pick<
+  ProjectTarget,
+  "escalateChannel" | "escalationUsers" | "escalationRoles"
+>;
+
+/** Everywhere escalations can go with the current settings and bindings, and whom they tag. */
+async function escalationTargets(runtime: ColibriRuntime): Promise<EscalationTarget[]> {
+  const { settings, bindings } = runtime;
+  const global: EscalationTarget = {
+    escalateChannel: settings.escalationsChannel || null,
+    ...globalTags(settings),
+  };
+  return [
+    global,
+    ...[...settings.projectChannelMap.values()].map((entry) => ({
+      escalateChannel: entry.escalateChannel ?? global.escalateChannel,
+      ...(entryTags(entry) ?? globalTags(settings)),
+    })),
+    ...(await Promise.all([...bindings.keys()].map((id) => runtime.projectTarget(id)))),
+  ];
 }
 
 async function resolveChannel(directory: Connection["directory"], nameOrRef: string) {
@@ -313,24 +383,40 @@ async function resolveChannel(directory: Connection["directory"], nameOrRef: str
   });
 }
 
-/** Who an escalation would fail to notify, and why. */
+/** Whom escalations would fail to notify, and why. */
 async function mentionWarnings(
-  { settings }: ColibriRuntime,
   { client, directory }: Pick<Connection, "client" | "directory">,
-  users: readonly string[],
-  roles: readonly string[],
+  targets: readonly EscalationTarget[],
 ): Promise<string[]> {
-  const channel = await directory.resolveChannel(settings.escalationsChannel);
-  const { warnings } = await directory.resolveMentionTargets({
-    users: [...new Set(users)],
-    roles: [...new Set(roles)],
-    escalationsChannelCanMentionRoles:
-      channel !== null && (await client.canInChannel(channel.ref, MENTION_ROLES)),
-  });
-  if (!channel) {
-    warnings.unshift(`The escalations channel "${settings.escalationsChannel}" doesn't exist.`);
+  const byChannel = new Map<string, { users: Set<string>; roles: Set<string> }>();
+  for (const { escalateChannel, escalationUsers, escalationRoles } of targets) {
+    if (!escalateChannel) continue;
+    const people = byChannel.get(escalateChannel) ?? { users: new Set(), roles: new Set() };
+    for (const user of escalationUsers) people.users.add(user);
+    for (const role of escalationRoles) people.roles.add(role);
+    byChannel.set(escalateChannel, people);
   }
-  return warnings;
+
+  const warnings = new Set<string>();
+  for (const [nameOrRef, people] of byChannel) {
+    // One unusable channel shouldn't hide what is wrong with the others.
+    const channel = await directory.resolveChannel(nameOrRef).catch((error: unknown) => {
+      warnings.add(`The escalations channel "${nameOrRef}" can't be used: ${errorMessage(error)}.`);
+      return undefined;
+    });
+    if (channel === undefined) continue;
+    if (channel === null) warnings.add(`The escalations channel "${nameOrRef}" doesn't exist.`);
+    const found = await directory.resolveMentionTargets({
+      users: [...people.users],
+      roles: [...people.roles],
+      escalationsChannelCanMentionRoles:
+        channel !== null && (await client.canInChannel(channel.ref, MENTION_ROLES)),
+    });
+    for (const warning of found.warnings) {
+      warnings.add(byChannel.size > 1 ? `In #${channel?.name ?? nameOrRef}: ${warning}` : warning);
+    }
+  }
+  return [...warnings];
 }
 
 const splitCsv = (value: string | undefined): string[] | undefined =>

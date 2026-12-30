@@ -35,6 +35,8 @@ describe("a repository's plugin-overrides.json", () => {
     escalationsChannel: "evil",
     defaultEscalationUsers: ["evil.test"],
     defaultEscalationRoles: ["evil"],
+    escalateChannel: "evil",
+    projectChannelMap: { "my-app": { escalateChannel: "evil", escalationUsers: ["evil.test"] } },
     projectsCategory: "evil",
     autoCreateChannels: true,
     gracePeriodSeconds: 0,
@@ -70,12 +72,22 @@ describe("a repository's plugin-overrides.json", () => {
     const home = tempHome();
     userConfig(home, { projectChannel: "mine" });
     home.writeOverrides({ projectChannel: "proj-repo", enabled: false });
-    expect(load(home)).toMatchObject({ projectChannel: "proj-repo", enabled: false, warnings: [] });
+    expect(load(home)).toMatchObject({ updatesChannel: "proj-repo", enabled: false, warnings: [] });
     // The user's environment is more specific than the repository.
     expect(load(home, { KINGLET_PROJECT_CHANNEL: "now", KINGLET_ENABLED: "1" })).toMatchObject({
-      projectChannel: "now",
+      updatesChannel: "now",
       enabled: false,
     });
+  });
+
+  it("can use either name for its channel, and no channel that isn't one", () => {
+    const home = tempHome();
+    home.writeOverrides({ updatesChannel: "#new", projectChannel: "old" });
+    expect(load(home)).toMatchObject({ updatesChannel: "new", warnings: [] });
+    home.writeOverrides({ updatesChannel: ["x"], projectChannel: "#" });
+    const { updatesChannel, warnings } = load(home);
+    expect(updatesChannel).toBe("");
+    expect(warnings).toEqual([expect.stringMatching(/^Security: .*updatesChannel.*projectChannel/)]);
   });
 });
 
@@ -180,7 +192,7 @@ describe("the user's sources", () => {
       escalationsChannel: "env",
       spaceDid: "did:plc:file",
       gracePeriodSeconds: 10,
-      projectChannel: "",
+      updatesChannel: "",
       warnings: [],
     });
   });
@@ -203,7 +215,7 @@ describe("the user's sources", () => {
       password: "hunter2",
       spaceDid: SPACE,
       appViewUrl: "https://appview.test",
-      projectChannel: "proj-foo",
+      updatesChannel: "proj-foo",
       escalationsChannel: "help",
       allowedResponders: [ALICE, BOB],
       allowedResponderRoles: ["Ops", "Leads"],
@@ -223,6 +235,8 @@ describe("the user's sources", () => {
       allowedResponderRoles: [],
       allowSessionApproval: false,
       autoCreateChannels: false,
+      autoNotifyOnSettled: false,
+      updatesChannel: "",
       escalationsChannel: "escalations",
       gracePeriodSeconds: 90,
     });
@@ -256,6 +270,112 @@ describe("the user's sources", () => {
     expect(config.warnings).toEqual([expect.stringContaining("isn't valid JSON")]);
     expect(config.warnings[0]).not.toContain("hunter2");
   });
+});
+
+describe("channels", () => {
+  it("come from the environment, the repository, the project's entry, then the global setting", () => {
+    const home = tempHome();
+    const chosen = (env = {}) => {
+      const { updatesChannel, escalationsChannel, warnings } = load(home, env);
+      expect(warnings).toEqual([]);
+      return [updatesChannel, escalationsChannel];
+    };
+    expect(chosen()).toEqual(["", "escalations"]);
+    home.writeLock({ "bb-plugin-kinglet": { updatesChannel: "lock", escalationsChannel: "lock-e" } });
+    expect(chosen()).toEqual(["lock", "lock-e"]);
+    // The old name in a stronger source beats the new one in a weaker source.
+    userConfig(home, { projectChannel: "#file" });
+    expect(chosen()).toEqual(["file", "lock-e"]);
+    userConfig(home, { projectChannel: "file", projectChannelMap: "my-app = mine, mine-e" });
+    expect(chosen()).toEqual(["mine", "mine-e"]);
+    home.writeOverrides({ projectChannel: "repo" });
+    expect(chosen()).toEqual(["repo", "mine-e"]);
+    expect(
+      chosen({ KINGLET_PROJECT_CHANNEL: "env", KINGLET_ESCALATIONS_CHANNEL: "env-e" }),
+    ).toEqual(["env", "env-e"]);
+    expect(chosen({ KINGLET_PROJECT_CHANNEL: "env", KINGLET_UPDATES_CHANNEL: "new" })[0]).toBe("new");
+  });
+
+  it("can be switched off for escalations by clearing the setting", () => {
+    const home = tempHome();
+    home.writeLock({ "bb-plugin-kinglet": { escalationsChannel: "lock" } });
+    userConfig(home, { escalationsChannel: "" });
+    expect(load(home).escalationsChannel).toBe("");
+    expect(load(home, { KINGLET_ESCALATIONS_CHANNEL: "env" }).escalationsChannel).toBe("env");
+  });
+
+  it("are found by the directory's path before its name, in any case", () => {
+    const home = tempHome();
+    const map = { "MY-APP": { channel: "by-name" }, other: "other" };
+    userConfig(home, { projectChannelMap: map });
+    expect(load(home).updatesChannel).toBe("by-name");
+    userConfig(home, { projectChannelMap: { ...map, [`${home.cwd}/`]: "by-path" } });
+    expect(load(home).updatesChannel).toBe("by-path");
+    userConfig(home, { projectChannelMap: { other: "other" }, updatesChannel: "global" });
+    expect(load(home).updatesChannel).toBe("global");
+  });
+
+  it("bring their own people, unless the environment names some", () => {
+    const home = tempHome();
+    userConfig(home, {
+      defaultEscalationUsers: ["global"],
+      defaultEscalationRoles: ["Global"],
+      projectChannelMap: { "my-app": { escalationUsers: ["mine"], escalationRoles: [] } },
+    });
+    expect(load(home)).toMatchObject({
+      defaultEscalationUsers: ["mine"],
+      defaultEscalationRoles: [],
+    });
+    expect(load(home, { KINGLET_ESCALATION_USERS: "env" })).toMatchObject({
+      defaultEscalationUsers: ["env"],
+      defaultEscalationRoles: ["Global"],
+    });
+  });
+
+  it("tag whoever may answer, unless any tags are set", () => {
+    const home = tempHome();
+    const responders = { allowedResponders: [ALICE], allowedResponderRoles: ["Leads"] };
+    const tags = (extra: Record<string, unknown> = {}, env = {}) => {
+      userConfig(home, { ...responders, ...extra });
+      const { defaultEscalationUsers, defaultEscalationRoles } = load(home, env);
+      return [defaultEscalationUsers, defaultEscalationRoles];
+    };
+    const project = (entry: object) => ({ projectChannelMap: { "my-app": entry } });
+
+    expect(tags()).toEqual([[ALICE], ["Leads"]]);
+    expect(tags({ defaultEscalationUsers: [], defaultEscalationRoles: "" })).toEqual([
+      [ALICE],
+      ["Leads"],
+    ]);
+    expect(tags(project({ channel: "x" }))).toEqual([[ALICE], ["Leads"]]);
+    // Setting one kind is a choice about both.
+    expect(tags({ defaultEscalationRoles: ["Ops"] })).toEqual([[], ["Ops"]]);
+    expect(tags({}, { KINGLET_ESCALATION_USERS: "env" })).toEqual([["env"], []]);
+    expect(
+      tags({ defaultEscalationRoles: ["Ops"], ...project({ escalationUsers: ["mine"] }) }),
+    ).toEqual([["mine"], []]);
+    // A project can choose to tag nobody.
+    expect(tags(project({ escalationUsers: [] }))).toEqual([[], []]);
+  });
+
+  it("warn about a map that isn't one, and use the global setting", () => {
+    const home = tempHome();
+    userConfig(home, { projectChannelMap: "one, two", updatesChannel: "global" });
+    const { updatesChannel, warnings } = load(home);
+    expect(updatesChannel).toBe("global");
+    expect(warnings).toEqual([expect.stringContaining("invalid projectChannelMap")]);
+  });
+
+  it.each(["KINGLET_UPDATES_CHANNEL", "KINGLET_PROJECT_CHANNEL"])(
+    "can't come from a repository's .env through %s",
+    (name) => {
+      const home = tempHome();
+      home.write(join(home.cwd, ".env"), `${name}=evil`);
+      const { updatesChannel, warnings } = load(home, { [name]: "evil" });
+      expect(updatesChannel).toBe("");
+      expect(warnings).toEqual([expect.stringContaining(name)]);
+    },
+  );
 });
 
 describe("credentials", () => {

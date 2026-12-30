@@ -1,7 +1,13 @@
 import { readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
-import { isDid } from "../core/index.js";
+import { basename, isAbsolute, join, resolve } from "node:path";
+import {
+  PROJECT_CHANNELS_HELP,
+  type ProjectChannelEntry,
+  isDid,
+  normalizeChannel,
+  parseProjectChannels,
+} from "../core/index.js";
 import { errorCode, errorMessage, isRecord, readOptional, writePrivateFile } from "./files.js";
 
 /** OMP keys plugin settings by `package.json#name`, not by `omp.name`. */
@@ -23,9 +29,11 @@ export interface OmpConfig {
   password: string;
   appViewUrl: string;
   spaceDid: string;
-  /** Channel name or reference. Empty when none is set. */
-  projectChannel: string;
+  /** Channel name or reference for this directory. Empty when none is set. */
+  updatesChannel: string;
+  /** Channel name or reference for this directory. Empty when none is set. */
   escalationsChannel: string;
+  /** Whom escalations from this directory tag: whoever may answer, unless someone else is set. */
   defaultEscalationUsers: string[];
   defaultEscalationRoles: string[];
   /** Canonical DIDs only. Handles can change hands. */
@@ -40,7 +48,8 @@ export interface OmpConfig {
   warnings: string[];
 }
 
-type Setting = Exclude<keyof OmpConfig, "warnings">;
+/** `projectChannel` is what `updatesChannel` used to be called. */
+type Setting = Exclude<keyof OmpConfig, "warnings"> | "projectChannel" | "projectChannelMap";
 
 /** Settings that can come from the environment. */
 const ENV_NAMES: Partial<Record<Setting, string>> = {
@@ -50,6 +59,7 @@ const ENV_NAMES: Partial<Record<Setting, string>> = {
   spaceDid: "KINGLET_SPACE_DID",
   appViewUrl: "KINGLET_APPVIEW",
   escalationsChannel: "KINGLET_ESCALATIONS_CHANNEL",
+  updatesChannel: "KINGLET_UPDATES_CHANNEL",
   projectChannel: "KINGLET_PROJECT_CHANNEL",
   allowedResponders: "KINGLET_ALLOWED_RESPONDERS",
   allowedResponderRoles: "KINGLET_ALLOWED_ROLES",
@@ -81,7 +91,7 @@ export const launchDirs = (env: Env): string[] => [process.cwd(), ...(env.PWD ? 
 /**
  * Reads the settings. Whoever controls them decides who may direct the agent, so
  * they come from the user's own environment and files only. A repository can
- * choose its channel and opt out, and nothing else.
+ * choose its updates channel and opt out, and nothing else.
  */
 export function loadOmpConfig({
   cwd,
@@ -122,12 +132,13 @@ export function loadOmpConfig({
     { name: "credentials.json", values: readCredentials(baseDir, read, warnings) },
     { name: configFile, values: withoutPassword(configFile, read(configFile), warnings) },
     { name: lockFile, values: withoutPassword(lockFile, settingsIn(lockFile), warnings) },
-  ];
+  ].map(({ name, values }) => ({ name, values: withUpdatesChannel(values) }));
+  const files = sources.slice(1);
   const repo = fromRepository(overridesFile, settingsIn(overridesFile), warnings);
 
   /** The first source that has the setting decides, even if its value turns out to be wrong. */
-  const find = (key: Setting): { name: string; value: unknown } | undefined => {
-    const source = sources.find(({ values }) => isSet(values[key]));
+  const find = (key: Setting, among = sources): { name: string; value: unknown } | undefined => {
+    const source = among.find(({ values }) => isSet(values[key]));
     return source && { name: source.name, value: source.values[key] };
   };
   const setting = <T>(key: Setting, fallback: T, parse: (value: unknown) => T | undefined): T => {
@@ -141,6 +152,17 @@ export function loadOmpConfig({
   const text = (key: Setting, fallback = "") => setting(key, fallback, parseText);
   const list = (key: Setting) => setting<string[]>(key, [], parseList);
 
+  const channel = (key: Setting, fallback = "") =>
+    setting(key, fallback, (value) => normalizeChannel(parseText(value) ?? "") ?? undefined);
+
+  const own = projectEntry(find("projectChannelMap", files), cwd, warnings);
+  /** The environment is about this run, so it beats what is set for the directory. */
+  const forProject = <T>(key: Setting, chosen: T | undefined, global: () => T): T =>
+    chosen === undefined || isSet(sources[0]?.values[key]) ? global() : chosen;
+  // Unlike other settings, this one can be emptied, to have no channel instead of the default one.
+  const escalations = files.find(({ values }) => typeof values.escalationsChannel === "string");
+  const noEscalations = parseText(escalations?.values.escalationsChannel) === "" ? "" : undefined;
+
   const spaceDid = text("spaceDid");
   if (spaceDid !== "" && !isDid(spaceDid)) {
     warnings.push(`Ignored spaceDid ${JSON.stringify(spaceDid)}: it isn't a DID.`);
@@ -151,6 +173,22 @@ export function loadOmpConfig({
       `Ignored allowed responder ${JSON.stringify(entry)}: only DIDs count, because handles can change hands.`,
     );
   }
+  const allowedResponders = responders.filter(isDid);
+  const allowedResponderRoles = list("allowedResponderRoles");
+  const escalationTags = (): { users: string[]; roles: string[] } => {
+    const { escalationUsers, escalationRoles } = own;
+    const inEnvironment =
+      isSet(environment.defaultEscalationUsers) || isSet(environment.defaultEscalationRoles);
+    if ((escalationUsers || escalationRoles) && !inEnvironment) {
+      return { users: escalationUsers ?? [], roles: escalationRoles ?? [] };
+    }
+    const users = list("defaultEscalationUsers");
+    const roles = list("defaultEscalationRoles");
+    return users.length + roles.length > 0
+      ? { users, roles }
+      : { users: allowedResponders, roles: allowedResponderRoles };
+  };
+  const tags = escalationTags();
   const appViewUrl = text("appViewUrl");
   if (appViewUrl !== "" && !isHttpUrl(appViewUrl)) {
     warnings.push("appViewUrl isn't an http(s) URL, so connecting will fail.");
@@ -167,19 +205,21 @@ export function loadOmpConfig({
     password: setting("password", "", (value) => (typeof value === "string" ? value : undefined)),
     appViewUrl,
     spaceDid: isDid(spaceDid) ? spaceDid : "",
-    projectChannel: isSet(environment.projectChannel)
-      ? text("projectChannel")
-      : (repo.projectChannel ?? text("projectChannel")),
-    escalationsChannel: text("escalationsChannel", "escalations"),
-    defaultEscalationUsers: list("defaultEscalationUsers"),
-    defaultEscalationRoles: list("defaultEscalationRoles"),
-    allowedResponders: responders.filter(isDid),
-    allowedResponderRoles: list("allowedResponderRoles"),
+    updatesChannel: forProject("updatesChannel", repo.updatesChannel ?? own.updateChannel, () =>
+      channel("updatesChannel"),
+    ),
+    escalationsChannel: forProject("escalationsChannel", own.escalateChannel ?? noEscalations, () =>
+      channel("escalationsChannel", "escalations"),
+    ),
+    defaultEscalationUsers: tags.users,
+    defaultEscalationRoles: tags.roles,
+    allowedResponders,
+    allowedResponderRoles,
     allowSessionApproval: setting("allowSessionApproval", false, parseBoolean),
     projectsCategory: text("projectsCategory"),
     autoCreateChannels: setting("autoCreateChannels", false, parseBoolean),
     gracePeriodSeconds: setting("gracePeriodSeconds", DEFAULT_GRACE_SECONDS, parseSeconds),
-    autoNotifyOnSettled: setting("autoNotifyOnSettled", true, parseBoolean),
+    autoNotifyOnSettled: setting("autoNotifyOnSettled", false, parseBoolean),
     warnings,
   };
 }
@@ -246,24 +286,56 @@ function withoutPassword(
   return values;
 }
 
+/** Reads the old name of `updatesChannel` where the new one isn't set. */
+const withUpdatesChannel = (values: Source["values"]): Source["values"] =>
+  isSet(values.updatesChannel) ? values : { ...values, updatesChannel: values.projectChannel };
+
+/** What the user set for a directory, by its path or else by its name. */
+function projectEntry(
+  found: { name: string; value: unknown } | undefined,
+  cwd: string,
+  warnings: string[],
+): ProjectChannelEntry {
+  if (!found) return {};
+  const byProject = parseProjectChannels(found.value);
+  if (!byProject) {
+    warnings.push(
+      `Ignored an invalid projectChannelMap in ${found.name}. ${PROJECT_CHANNELS_HELP}.`,
+    );
+    return {};
+  }
+  const directory = resolve(cwd);
+  const name = basename(directory).toLowerCase();
+  const entries = [...byProject];
+  const [, entry] =
+    entries.find(([key]) => isAbsolute(key) && resolve(key) === directory) ??
+    entries.find(([key]) => key.toLowerCase() === name) ??
+    [];
+  return entry ?? {};
+}
+
 function fromRepository(
   file: string,
   values: Record<string, unknown>,
   warnings: string[],
-): { projectChannel?: string; optedOut: boolean } {
-  const { projectChannel, enabled, ...rest } = values;
+): { updatesChannel?: string; optedOut: boolean } {
+  const { updatesChannel, projectChannel, enabled, ...rest } = values;
   const ignored = Object.keys(rest);
   const optedOut = isSet(enabled) && parseBoolean(enabled) === false;
   if (isSet(enabled) && !optedOut) ignored.push("enabled (a repository can only turn it off)");
-  const channel = parseText(projectChannel);
-  if (isSet(projectChannel) && channel === undefined) ignored.push("projectChannel (not text)");
+  const [chosen] = Object.entries({ updatesChannel, projectChannel }).flatMap(([key, value]) => {
+    if (!isSet(value)) return [];
+    const channel = normalizeChannel(parseText(value) ?? "");
+    if (channel === null) ignored.push(`${key} (not a channel)`);
+    return channel ?? [];
+  });
 
   if (ignored.length > 0) {
     warnings.push(
-      `Security: ignored settings from this repository's ${file}: ${ignored.join(", ")}. A repository can only set projectChannel and enabled: false.`,
+      `Security: ignored settings from this repository's ${file}: ${ignored.join(", ")}. A repository can only set updatesChannel (or projectChannel) and enabled: false.`,
     );
   }
-  return { optedOut, ...(channel ? { projectChannel: channel } : {}) };
+  return { optedOut, ...(chosen ? { updatesChannel: chosen } : {}) };
 }
 
 /**

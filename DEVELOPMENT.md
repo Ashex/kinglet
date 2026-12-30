@@ -28,7 +28,7 @@ This table summarizes the repository layout and boundary rules.
 
 | Path | Contents | Import boundary |
 | --- | --- | --- |
-| `src/core/` | Shared Colibri coordinator, rich-text compiler, directory, redactor, and SDK adapter | Must never import `@get-bb/*` or `@oh-my-pi/*` |
+| `src/core/` | Shared Colibri coordinator, channel-map parser, response formatter, rich-text compiler, directory, redactor, and SDK adapter | Must never import `@get-bb/*` or `@oh-my-pi/*` |
 | `src/bb/` | BB plugin entry point, settings, SQLite storage, interaction bridge, tools, and CLI | Must never import `@oh-my-pi/*` or `src/omp/*` |
 | `src/omp/` | Standalone OMP extension, config loader, auth-slot pool, session state, tools, and `/kinglet` | Must import `@oh-my-pi/*` and `zod` as `import type` only; never import `@get-bb/*` |
 | `skills/kinglet/` | Standing skill bundled with the BB plugin (`SKILL.md`) | Plain Markdown |
@@ -39,11 +39,13 @@ This table summarizes the repository layout and boundary rules.
 
 | Module | Responsibility |
 | --- | --- |
-| `types.ts` | Record schemas, `CoordinatorStore` and `ColibriClientLike` contracts, and `InMemoryCoordinatorStore` |
-| `facets.ts` | Markdown-to-Colibri rich-text compilation, UTF-8 byte truncation (`2048` / `32` / `128`), and code-block-safe chunking |
+| `types.ts` | Record schemas (including stored inbound responses), `CoordinatorStore` and `ColibriClientLike` contracts, and `InMemoryCoordinatorStore` |
+| `facets.ts` | Markdown-to-Colibri rich-text compilation, UTF-8 byte truncation, and code-block-safe chunking |
 | `directory.ts` | Channel, member, and role lookups; DID/role allowlist enforcement; mention facet resolution |
-| `coordinator.ts` | Status updates, lazy anchored threads, escalations, thread watching, offline backfill, and reply routing |
-| `client-factory.ts` | Adapts `@colibri-social/sdk` (`ColibriClient`, `Outbox`, live subscriptions, attachment downloads) to `ColibriClientLike` |
+| `channels.ts` | Channel-name normalization and the `projectChannelMap` parser that both hosts share |
+| `coordinator.ts` | Flat updates, escalations, responses (in place, or in a thread it opens on its own posts) and resolution, reactions, thread watching, offline backfill, reply routing, and response recording |
+| `responses.ts` | Lists stored responses while disconnected, and formats responses for agents |
+| `client-factory.ts` | Adapts `@colibri-social/sdk` (`ColibriClient`, `Outbox`, live subscriptions, attachment downloads) to `ColibriClientLike`, and frames inbound replies as prompts |
 | `media.ts` | Magic-byte MIME sniffing, raster verification, filename sanitization, and bounded streaming downloads |
 | `redact.ts` | Redacts common secret formats before automated posts reach Colibri |
 
@@ -52,13 +54,13 @@ This table summarizes the repository layout and boundary rules.
 | Module | Responsibility |
 | --- | --- |
 | `server.ts` | Plugin entry point registering settings, tools, CLI, lifecycle listeners, and the `kinglet-bot` background service |
-| `settings.ts` | Setting descriptors, Zod schemas, `projectChannelMap` parser, and reconnect triggers |
-| `storage.ts` | SQLite WAL store for coordinator state and project bindings; stores Colibri session tokens separately in `files/session.json` (`0600`) |
+| `settings.ts` | Setting descriptors (including global `updatesChannel` and `escalationsChannel`), validation, and reconnect triggers |
+| `storage.ts` | SQLite WAL store for coordinator state, inbound responses, and project bindings; stores Colibri session tokens separately in `files/session.json` (`0600`) |
 | `runtime.ts` | Manages connection lifecycle, backoff retries, failed-delivery retries, and graceful shutdown |
-| `projects.ts` | Resolves project channel targets and per-project escalation tags |
+| `projects.ts` | Resolves each project's updates channel, escalations channel, and escalation tags: setting, then binding, then global. Tags end with the allowed responders |
 | `interactions.ts` | Bridges unanswered BB approvals, structured questions, and UI-only prompts to Colibri |
 | `answers.ts` | Parses strict approval commands and structured question replies |
-| `tools.ts` | Registers `kinglet_post_status`, `kinglet_escalate`, `kinglet_resolve_escalation`, and synchronous `bb.agents.configure` |
+| `tools.ts` | Registers `kinglet_update`, `kinglet_escalate`, `kinglet_respond`, `kinglet_list_responses`, and `kinglet_react`, and decides which sessions get them (`configureAgent`) |
 | `cli.ts` | Implements `bb kinglet` subcommands |
 | `media.ts` | Confined outbound file reading (`bb.sdk.files.read`) and inbound attachment staging (`bb.sdk.projects.attachments.upload`) |
 | `markdown.ts` | Escapes and excerpts untrusted text for Colibri posts |
@@ -68,12 +70,12 @@ This table summarizes the repository layout and boundary rules.
 | Module | Responsibility |
 | --- | --- |
 | `index.ts` | Extension entry point, BB/ACP/subagent deferral, static system prompt, and lifecycle hooks |
-| `config.ts` | Layered config loading plus `.omp/plugin-overrides.json` and `.env*` security filtering |
+| `config.ts` | Layered config loading, per-directory channels from `projectChannelMap`, and `.omp/plugin-overrides.json` and `.env*` security filtering |
 | `runtime.ts` | Per-session lifecycle, tool activation, background reconnects, and 1200 ms shutdown drain |
 | `session-store.ts` | Process file locks, 64-slot auth pool, bot-label cache, and per-session persistence with cursor holding |
-| `state.ts` | Atomic JSON `CoordinatorStore` implementation for individual OMP sessions |
+| `state.ts` | Atomic JSON `CoordinatorStore` implementation for individual OMP sessions, including inbound responses |
 | `interactions.ts` | Escalates OMP tool approvals and plan reviews, and delivers replies as asides |
-| `tools.ts` | Registers `kinglet_post_status`, `kinglet_escalate`, and `kinglet_resolve_escalation` using `pi.zod` |
+| `tools.ts` | Registers the same five tools as BB using `pi.zod` |
 | `commands.ts` | Implements `/kinglet` slash commands |
 | `files.ts` | Atomic `0600` file and `0700` directory helpers |
 | `media.ts` | `cwd`-confined outbound file loading and private inbound attachment staging with inline raster images |
@@ -92,7 +94,7 @@ To integrate `src/core/` into another agent host, implement these four steps:
 
 Tests run with Vitest (`npm test`) and execute without network access:
 
-- **`test/core/`** exercises `facets.ts`, `directory.ts`, `coordinator.ts`, `client-factory.ts`, and `redact.ts` against an in-memory Space (`FakeColibri`) and the real SDK outbox.
+- **`test/core/`** exercises `channels.ts`, `facets.ts`, `directory.ts`, `coordinator.ts`, `client-factory.ts`, `media.ts`, and `redact.ts` against an in-memory Space (`FakeColibri`) and the real SDK outbox.
 - **`test/bb/`** runs the BB plugin against `@get-bb/plugin-sdk/testing` with real SQLite databases, simulated catch-up (`fake-catch-up.ts`), reload/crash scenarios, and `experimental_scanPublicSdkOnly`.
 - **`test/omp/`** runs the OMP extension against `FakeOmp`, real temp directories, lock contention tests, `.env*`/override security tests, and an AST/regex boundary check ensuring `src/omp/` only imports `@oh-my-pi/*` and `zod` as types.
 

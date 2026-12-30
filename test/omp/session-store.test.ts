@@ -1,7 +1,11 @@
 import { existsSync, readFileSync, readdirSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { EscalationRecord, StatusAnchorRecord } from "../../src/core/index.js";
+import type {
+  EscalationRecord,
+  InboundResponseRecord,
+  StatusAnchorRecord,
+} from "../../src/core/index.js";
 import {
   type AuthSlot,
   SessionStore,
@@ -13,7 +17,7 @@ import {
   rememberBotLabel,
 } from "../../src/omp/session-store.js";
 import { FileCoordinatorStore } from "../../src/omp/state.js";
-import { BOT, ESCALATIONS, PROJECT } from "../core/fake-client.js";
+import { ALICE, BOT, ESCALATIONS, PROJECT } from "../core/fake-client.js";
 import { DEAD_PID, cleanUp, onCleanup, tempHome } from "./fixtures.js";
 
 afterEach(cleanUp);
@@ -61,6 +65,24 @@ const escalation = (escalationRkey: string): EscalationRecord => ({
   metadataJson: null,
   createdAt: 1,
   resolvedAt: null,
+});
+const response = (rkey: string): InboundResponseRecord => ({
+  responseId: rkey,
+  uri: `uri-${rkey}`,
+  rkey,
+  scopeKey: "s",
+  channelRef: PROJECT,
+  channelName: "proj-foo",
+  inThread: false,
+  authorDid: ALICE,
+  authorHandle: "alice.test",
+  text: "hi",
+  createdAt: "2026-01-01T00:00:00.000Z",
+  receivedAt: 1,
+  targetKind: "update",
+  targetRkey: "a",
+  parentRkey: "a",
+  attachmentCount: 0,
 });
 
 describe("locks", () => {
@@ -363,6 +385,16 @@ describe("FileCoordinatorStore", () => {
     expect(after.claimReply("delivered")).toBe(false);
     expect(after.claimReply("crashed")).toBe(true);
     expect(after.claimReply("released")).toBe(true);
+  });
+
+  it("deletes a response from the file too", () => {
+    const file = join(tempHome().baseDir, "s.state.json");
+    const store = new FileCoordinatorStore(file);
+    store.saveResponse(response("r1"));
+    store.saveResponse(response("r2"));
+    store.deleteResponse("uri-r1");
+    expect(store.listResponses("s")).toEqual([response("r2")]);
+    expect(new FileCoordinatorStore(file).listResponses("s")).toEqual([response("r2")]);
   });
 
   it("starts empty on a broken file, and sets it aside", () => {

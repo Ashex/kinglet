@@ -4,12 +4,11 @@ import {
   ColibriCoordinator,
   type ColibriCoordinatorOptions,
   type CoreLogger,
-  type PostStatusInput,
+  type OutgoingFile,
   type PostStatusResult,
   type ResolvedChannel,
   SpaceDirectory,
   type connectColibri,
-  externalUrl,
 } from "../core/index.js";
 import {
   type ProjectRef,
@@ -37,6 +36,13 @@ export interface Connection {
 export interface RuntimeDeps {
   connect: typeof connectColibri;
   now: () => number;
+}
+
+export interface UpdateInput {
+  /** The thread the update belongs to. */
+  scopeKey: string;
+  markdown: string;
+  files?: OutgoingFile[];
 }
 
 /** What the connection needs from the part that handles interactions. */
@@ -172,22 +178,8 @@ export class ColibriRuntime {
     // A name is only worth a request when the setting could match one.
     const byId: ProjectRef = { id: thread.projectId, name: null };
     if (isBound(byId, this.#settings, this.#bindings)) return true;
-    if (this.#settings.projectChannelMap.size === 0 && this.#settings.projectChannels.length === 0) {
-      return false;
-    }
+    if (this.#settings.projectChannelMap.size === 0) return false;
     return isBound(await this.projectRef(thread.projectId), this.#settings, this.#bindings);
-  }
-
-  /** A link that works on another machine, or null. Never a loopback address. */
-  threadUrl(threadId: string): string | null {
-    const base =
-      externalUrl(this.#settings.publicAppUrl) ?? externalUrl(this.bb.server.experimental_appUrl);
-    if (!base) return null;
-    const url = new URL(base);
-    url.search = "";
-    url.hash = "";
-    url.pathname = `${url.pathname.replace(/\/+$/, "")}/threads/${encodeURIComponent(threadId)}`;
-    return url.href;
   }
 
   /** Finds a project's channel, creating it when that is turned on. */
@@ -206,25 +198,31 @@ export class ColibriRuntime {
     });
   }
 
-  /** Posts for a thread. Follow-ups stay with the update they follow, whatever the project's channel. */
-  async postStatus(
-    projectId: string,
-    input: Omit<PostStatusInput, "projectChannel"> & { channel?: string },
-  ): Promise<PostStatusResult> {
+  /** Posts a new update for a thread in its project's channel. */
+  async postUpdate(projectId: string, input: UpdateInput): Promise<PostStatusResult> {
     const { coordinator } = this.requireConnection();
-    const { channel, ...status } = input;
-    const joinsThread =
-      status.followUpTo !== undefined ||
-      (status.followUp && this.storage.coordinator.getLatestAnchorForScope(status.scopeKey) !== null);
-    if (joinsThread) return coordinator.postStatus({ ...status, projectChannel: "" });
+    const project = await this.projectRef(projectId);
+    const { updateChannel } = resolveProjectTarget(project, this.#settings, this.#bindings);
+    if (!updateChannel) {
+      throw new Error(
+        "No updates channel is set for this project. Someone has to set updatesChannel or projectChannelMap in Kinglet's settings, or run `bb kinglet bind-project --update <channel>`.",
+      );
+    }
+    const { ref } = await this.ensureChannel(updateChannel, project.name);
+    return coordinator.postStatus({ ...input, projectChannel: ref });
+  }
 
-    const project = channel ? null : await this.projectRef(projectId);
-    const target =
-      channel ??
-      resolveProjectTarget(project ?? { id: projectId, name: null }, this.#settings, this.#bindings)
-        .channel;
-    const { ref } = await this.ensureChannel(target, project?.name);
-    return coordinator.postStatus({ ...status, projectChannel: ref });
+  /** Replies to a thread's latest update, or posts one if there is none and the project has a channel. */
+  async notify(projectId: string, input: UpdateInput): Promise<void> {
+    const { scopeKey, ...message } = input;
+    const latest = this.storage.coordinator.getLatestAnchorForScope(scopeKey);
+    if (latest) {
+      const { coordinator } = this.requireConnection();
+      const target = latest.anchorRkey;
+      await coordinator.respond({ scopeKey, target, openThread: false, ...message });
+    } else if ((await this.projectTarget(projectId)).updateChannel) {
+      await this.postUpdate(projectId, input);
+    }
   }
 
   // Connection ----------------------------------------------------------------

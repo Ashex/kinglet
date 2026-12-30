@@ -1,14 +1,16 @@
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync, chmodSync } from "node:fs";
 import { join } from "node:path";
 import { type FakePluginHost, createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   type EscalationRecord,
+  type InboundResponseRecord,
   type StatusAnchorRecord,
   InMemoryCoordinatorStore,
 } from "../../src/core/index.js";
-import { BbStorage, SqliteCoordinatorStore } from "../../src/bb/storage.js";
-import { ALICE, ESCALATIONS, PROJECT, SPACE } from "../core/fake-client.js";
+import { BbStorage, MIGRATIONS, SqliteCoordinatorStore } from "../../src/bb/storage.js";
+import { ALICE, BOB, ESCALATIONS, PROJECT, SPACE } from "../core/fake-client.js";
 import { threadSpace } from "@colibri-social/lib";
 
 const SESSION = "colibri.session.v1:bot.test";
@@ -43,6 +45,26 @@ const escalation = (extra: Partial<EscalationRecord> = {}): EscalationRecord => 
   metadataJson: '{"a":1}',
   createdAt: 1,
   resolvedAt: null,
+  ...extra,
+});
+
+const response = (extra: Partial<InboundResponseRecord> = {}): InboundResponseRecord => ({
+  responseId: "r1",
+  uri: "uri-1",
+  rkey: "r1",
+  scopeKey: "thread-1",
+  channelRef: ESCALATIONS,
+  channelName: "escalations",
+  inThread: false,
+  authorDid: ALICE,
+  authorHandle: "alice.test",
+  text: "Take B",
+  createdAt: "2026-01-01T00:00:00.000Z",
+  receivedAt: 1,
+  targetKind: "escalation",
+  targetRkey: "e1",
+  parentRkey: "e1",
+  attachmentCount: 0,
   ...extra,
 });
 
@@ -145,6 +167,8 @@ describe("project bindings", () => {
       projectId: "p1",
       channelRef: PROJECT,
       channelName: "proj-foo",
+      escalateChannelRef: ESCALATIONS,
+      escalateChannelName: "escalations",
       escalationUsers: ["alice.test"],
       escalationRoles: ["On call"],
       updatedAt: 1,
@@ -154,6 +178,47 @@ describe("project bindings", () => {
     expect(storage.listProjectBindings()).toEqual([
       { ...binding, escalationUsers: [], updatedAt: 2 },
     ]);
+  });
+});
+
+describe("migrations", () => {
+  it("keep what version 0.3.0 stored, and never change its statements", () => {
+    const released = MIGRATIONS.slice(0, 12);
+    // BB refuses to open a database whose earlier statements differ.
+    expect(createHash("sha256").update(released.join("\n;\n")).digest("hex")).toBe(
+      "e2b20affa4ebbcf152b2b77564bb5bc0c9c060a694a76ba8d0899ad456b98c77",
+    );
+
+    const old = createFakePluginHost();
+    try {
+      const db = old.bb.storage.database();
+      old.bb.storage.migrate(db, released);
+      db.prepare("INSERT INTO project_bindings VALUES (?, ?, ?, ?, ?, ?)").run(
+        "p1",
+        PROJECT,
+        "proj-foo",
+        '["alice.test"]',
+        "[]",
+        1,
+      );
+      const upgraded = new BbStorage(old.bb);
+      expect(upgraded.listProjectBindings()).toEqual([
+        {
+          projectId: "p1",
+          channelRef: PROJECT,
+          channelName: "proj-foo",
+          escalateChannelRef: null,
+          escalateChannelName: null,
+          escalationUsers: ["alice.test"],
+          escalationRoles: [],
+          updatedAt: 1,
+        },
+      ]);
+      upgraded.coordinator.saveResponse(response());
+      expect(new BbStorage(old.bb).coordinator.listResponses("thread-1")).toEqual([response()]);
+    } finally {
+      void old.harness.lifecycle.dispose();
+    }
   });
 });
 
@@ -238,6 +303,62 @@ describe.each([
     expect(store.getEscalation("e1")).toMatchObject({ status: "resolved", resolvedAt: 5 });
     expect(store.listOpenEscalations()).toEqual([]);
     expect(store.getOpenEscalationByInteraction("int-1")).toBeNull();
+  });
+
+  it("finds responses by ID, URI, key or message, within their scope", () => {
+    const store = create();
+    const inThread = response({ channelRef: THREAD, inThread: true, parentRkey: null });
+    store.saveResponse(response({ text: "Draft" }));
+    store.saveResponse(inThread);
+    expect(store.listResponses("thread-1")).toEqual([inThread]);
+    expect(store.getResponse("thread-1", "uri-1")).toEqual(inThread);
+    expect(store.getResponse("thread-2", "r1")).toBeNull();
+    expect(store.findResponseByMessage(THREAD, ALICE, "r1")).toEqual(inThread);
+    expect(store.findResponseByMessage(THREAD, BOB, "r1")).toBeNull();
+    expect(store.findResponseByMessage(ESCALATIONS, ALICE, "r1")).toBeNull();
+
+    // An ID counts before a key that others share.
+    const suffixed = response({ uri: "uri-2", responseId: "r1-ab12", authorDid: BOB });
+    store.saveResponse(suffixed);
+    expect(store.getResponse("thread-1", "r1")).toEqual(inThread);
+    expect(store.getResponse("thread-1", "r1-ab12")).toEqual(suffixed);
+    store.saveResponse(response({ uri: "uri-3", responseId: "x-1", rkey: "x" }));
+    expect(store.getResponse("thread-1", "x")?.uri).toBe("uri-3");
+    store.saveResponse(response({ uri: "uri-4", responseId: "x-2", rkey: "x" }));
+    expect(() => store.getResponse("thread-1", "x")).toThrow(/Multiple responses share key "x"/);
+  });
+
+  it("deletes one response by URI, and can store it again", () => {
+    const store = create();
+    const other = response({ uri: "uri-2", responseId: "r2", rkey: "r2" });
+    store.saveResponse(response());
+    store.saveResponse(other);
+
+    store.deleteResponse("uri-1");
+    store.deleteResponse("unknown");
+    expect(store.listResponses("thread-1")).toEqual([other]);
+    expect(store.getResponse("thread-1", "r1")).toBeNull();
+
+    store.saveResponse(response());
+    expect(store.getResponse("thread-1", "r1")).toEqual(response());
+  });
+
+  it("lists the latest responses, oldest first", () => {
+    const store = create();
+    const save = (rkey: string, receivedAt: number, extra: Partial<InboundResponseRecord> = {}) =>
+      store.saveResponse(response({ responseId: rkey, uri: rkey, rkey, receivedAt, ...extra }));
+    save("c", 2);
+    save("b", 2, { targetRkey: "e2" });
+    save("a", 3);
+    save("d", 1);
+    save("other", 9, { scopeKey: "thread-2" });
+    const keys = (options?: { targetRkey?: string; limit?: number }) =>
+      store.listResponses("thread-1", options).map(({ rkey }) => rkey);
+    expect(keys()).toEqual(["d", "b", "c", "a"]);
+    expect(keys({ limit: 2 })).toEqual(["c", "a"]);
+    expect(keys({ targetRkey: "e1", limit: 2 })).toEqual(["c", "a"]);
+    expect(keys({ targetRkey: "e2" })).toEqual(["b"]);
+    expect(keys({ limit: 0 })).toEqual([]);
   });
 
   it("remembers what a reply stands in for", () => {
